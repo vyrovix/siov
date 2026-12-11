@@ -265,6 +265,25 @@ impl Hasher for StableFnv64 {
     }
 }
 
+// Write through the existing file instead of replacing it so its creation
+// time (the inode birth time on filesystems that expose one) is preserved.
+// Truncating/writing updates the modification time, so restore that timestamp
+// after the optimized bytes have been written.
+fn write_optimized_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    let original_modified = file.metadata()?.modified()?;
+
+    // Attempt to restore the timestamp even if writing fails after truncation.
+    let write_result = (|| {
+        file.set_len(0)?;
+        file.write_all(data)
+    })();
+    let timestamp_result = file.set_times(fs::FileTimes::new().set_modified(original_modified));
+
+    write_result?;
+    timestamp_result
+}
+
 fn process_file(
     path: &Path,
     options: &oxipng::Options,
@@ -302,7 +321,7 @@ fn process_file(
         Ok(optimized) => {
             let optimized_size = optimized.len();
             let final_data = if optimized_size < original_size {
-                match fs::write(path, &optimized) {
+                match write_optimized_file(path, &optimized) {
                     Ok(()) => {
                         println!(
                             "[{}] {}",
@@ -312,7 +331,10 @@ fn process_file(
                         optimized
                     }
                     Err(error) => {
-                        eprintln!("Failed to write \"{}\": {error}", path.display());
+                        eprintln!(
+                            "Failed to write optimized data or restore the original modification date for \"{}\": {error}",
+                            path.display()
+                        );
                         return None;
                     }
                 }
@@ -346,5 +368,55 @@ fn process_file(
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn optimized_write_preserves_file_timestamps() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "siov-timestamp-test-{}-{unique}.png",
+            std::process::id()
+        ));
+
+        fs::write(&path, b"original image data").unwrap();
+        let old_modified = SystemTime::now() - Duration::from_secs(60 * 60);
+        fs::File::open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old_modified))
+            .unwrap();
+
+        let original_metadata = fs::metadata(&path).unwrap();
+        let original_modified = original_metadata.modified().unwrap();
+        let original_created = original_metadata.created().ok();
+        #[cfg(unix)]
+        let original_inode = {
+            use std::os::unix::fs::MetadataExt;
+            original_metadata.ino()
+        };
+
+        write_optimized_file(&path, b"optimized image data").unwrap();
+
+        let optimized_metadata = fs::metadata(&path).unwrap();
+        assert_eq!(optimized_metadata.modified().unwrap(), original_modified);
+        if let Some(original_created) = original_created {
+            assert_eq!(optimized_metadata.created().ok(), Some(original_created));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(optimized_metadata.ino(), original_inode);
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"optimized image data");
+
+        fs::remove_file(path).unwrap();
     }
 }

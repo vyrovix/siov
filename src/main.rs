@@ -23,8 +23,7 @@ fn main() {
     let oxipng_options = oxipng::Options::max_compression();
 
     let paths: Vec<PathBuf> = vec![
-        "/home/vyrovix/",
-        //"/home/vyrovix/Downloads/1*1_black.png",
+        "/home/YOUR_USER_HERE",
     ]
     .into_iter()
     .map(PathBuf::from)

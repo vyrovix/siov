@@ -10,6 +10,8 @@ use gtk::glib;
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -17,6 +19,9 @@ use std::thread;
 use std::time::Duration;
 
 const APPLICATION_ID: &str = "io.github.vyrovix.siov";
+const ISSUE_URL: &str = "https://github.com/vyrovix/siov/issues/new";
+const LICENSE_URL: &str = "https://github.com/vyrovix/siov/blob/main/LICENSE";
+const GPL_URL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
 
 struct FileRow {
     original: gtk::Label,
@@ -51,6 +56,7 @@ pub fn run(options: CliOptions) {
 }
 
 fn build_window(application: &gtk::Application, options: CliOptions) {
+    apply_saved_theme_preference();
     install_css();
 
     let window = gtk::ApplicationWindow::builder()
@@ -75,9 +81,56 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
     let optimize_button = gtk::Button::with_label("Optimize");
     optimize_button.add_css_class("suggested-action");
     optimize_button.set_sensitive(false);
+
+    let menu_button = gtk::MenuButton::new();
+    menu_button.set_icon_name("open-menu-symbolic");
+    menu_button.set_tooltip_text(Some("Main menu"));
+    let menu_popover = gtk::Popover::new();
+    let menu_content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    menu_content.set_margin_top(6);
+    menu_content.set_margin_bottom(6);
+    menu_content.set_margin_start(6);
+    menu_content.set_margin_end(6);
+    let preferences_button = gtk::Button::with_label("Preferences");
+    preferences_button.set_halign(gtk::Align::Fill);
+    preferences_button.set_has_frame(false);
+    let about_button = gtk::Button::with_label("About SIOV");
+    about_button.set_halign(gtk::Align::Fill);
+    about_button.set_has_frame(false);
+    menu_content.append(&preferences_button);
+    menu_content.append(&about_button);
+    menu_popover.set_child(Some(&menu_content));
+    menu_button.set_popover(Some(&menu_popover));
+
+    {
+        let parent = window.downgrade();
+        let popover = menu_popover.downgrade();
+        preferences_button.connect_clicked(move |_| {
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+            if let Some(parent) = parent.upgrade() {
+                show_preferences_dialog(&parent);
+            }
+        });
+    }
+    {
+        let parent = window.downgrade();
+        let popover = menu_popover.downgrade();
+        about_button.connect_clicked(move |_| {
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+            if let Some(parent) = parent.upgrade() {
+                show_about_dialog(&parent);
+            }
+        });
+    }
+
     header.pack_start(&add_images_button);
     header.pack_start(&add_folder_button);
     header.pack_end(&optimize_button);
+    header.pack_end(&menu_button);
     window.set_titlebar(Some(&header));
 
     let page = gtk::Box::new(gtk::Orientation::Vertical, 16);
@@ -86,19 +139,6 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
     page.set_margin_start(24);
     page.set_margin_end(24);
     page.add_css_class("siov-page");
-
-    let intro = gtk::Box::new(gtk::Orientation::Vertical, 5);
-    let heading = gtk::Label::new(Some("Image optimization"));
-    heading.set_halign(gtk::Align::Start);
-    heading.add_css_class("page-title");
-    let subtitle = gtk::Label::new(Some(
-        "Make PNG files smaller without changing their pixels or file dates.",
-    ));
-    subtitle.set_halign(gtk::Align::Start);
-    subtitle.add_css_class("dim-label");
-    intro.append(&heading);
-    intro.append(&subtitle);
-    page.append(&intro);
 
     let filters_expander = gtk::Expander::new(Some("Filtering options"));
     filters_expander.add_css_class("filter-expander");
@@ -169,17 +209,16 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
     column_header.set_margin_bottom(10);
     column_header.set_margin_start(14);
     column_header.set_margin_end(14);
-    let name_heading = table_heading("IMAGE");
-    let original_heading = table_heading("ORIGINAL");
-    let result_heading = table_heading("RESULT");
-    let saved_heading = table_heading("SAVED");
-    let status_heading = table_heading("STATUS");
+    let name_heading = table_heading("image");
+    let original_heading = table_heading("original");
+    let result_heading = table_heading("result");
+    let saved_heading = table_heading("saved");
+    let status_heading = table_heading("status");
     name_heading.set_hexpand(true);
     for heading in [&original_heading, &result_heading, &saved_heading] {
-        heading.set_width_chars(10);
-        heading.set_halign(gtk::Align::End);
+        set_numeric_column(heading);
     }
-    status_heading.set_width_chars(16);
+    set_status_column(&status_heading);
     column_header.set_hexpand(true);
     column_header.attach(&name_heading, 0, 0, 1, 1);
     column_header.attach(&original_heading, 1, 0, 1, 1);
@@ -557,11 +596,161 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
     }
 }
 
+fn show_preferences_dialog(parent: &gtk::ApplicationWindow) {
+    let dialog = gtk::Dialog::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title("Preferences")
+        .default_width(420)
+        .build();
+    dialog.add_button("Done", gtk::ResponseType::Close);
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    content.set_margin_top(18);
+    content.set_margin_bottom(18);
+    content.set_margin_start(20);
+    content.set_margin_end(20);
+
+    let appearance_title = gtk::Label::new(Some("Appearance"));
+    appearance_title.set_halign(gtk::Align::Start);
+    appearance_title.add_css_class("heading");
+
+    let appearance_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let appearance_text = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    appearance_text.set_hexpand(true);
+    let dark_mode_title = gtk::Label::new(Some("Dark mode"));
+    dark_mode_title.set_halign(gtk::Align::Start);
+    let dark_mode_description = gtk::Label::new(Some(
+        "Use a dark appearance for the SIOV interface.",
+    ));
+    dark_mode_description.set_halign(gtk::Align::Start);
+    dark_mode_description.add_css_class("dim-label");
+    dark_mode_description.set_wrap(true);
+    appearance_text.append(&dark_mode_title);
+    appearance_text.append(&dark_mode_description);
+
+    let dark_mode_switch = gtk::Switch::new();
+    dark_mode_switch.set_valign(gtk::Align::Center);
+    if let Some(settings) = gtk::Settings::default() {
+        let initial_value = load_theme_preference().unwrap_or_else(|| {
+            settings.property::<bool>("gtk-application-prefer-dark-theme")
+        });
+        dark_mode_switch.set_active(initial_value);
+        let settings_for_switch = settings.clone();
+        dark_mode_switch.connect_active_notify(move |switch| {
+            let dark_mode = switch.is_active();
+            settings_for_switch.set_property("gtk-application-prefer-dark-theme", dark_mode);
+            save_theme_preference(dark_mode);
+        });
+    } else {
+        dark_mode_switch.set_sensitive(false);
+        dark_mode_description.set_text("Appearance preferences are unavailable on this display.");
+    }
+
+    appearance_row.append(&appearance_text);
+    appearance_row.append(&dark_mode_switch);
+    content.append(&appearance_title);
+    content.append(&appearance_row);
+    dialog.content_area().append(&content);
+    dialog.connect_response(|dialog, _| dialog.close());
+    dialog.present();
+}
+
+fn show_about_dialog(parent: &gtk::ApplicationWindow) {
+    let dialog = gtk::Dialog::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title("About SIOV")
+        .default_width(440)
+        .build();
+    dialog.add_button("Close", gtk::ResponseType::Close);
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.set_margin_top(20);
+    content.set_margin_bottom(20);
+    content.set_margin_start(22);
+    content.set_margin_end(22);
+
+    let name = gtk::Label::new(Some("SIOV"));
+    name.add_css_class("title-1");
+    let version = gtk::Label::new(Some(&format!("Version {}", env!("CARGO_PKG_VERSION"))));
+    version.add_css_class("dim-label");
+    let details = gtk::Label::new(Some(
+        "A fast, Rust-native PNG optimizer powered by Oxipng. Images are processed locally, and an original is only replaced when the optimized result is smaller.",
+    ));
+    details.set_halign(gtk::Align::Start);
+    details.set_xalign(0.0);
+    details.set_wrap(true);
+
+    let issue_link = gtk::LinkButton::with_label(ISSUE_URL, "Report an issue");
+    issue_link.set_halign(gtk::Align::Start);
+
+    let legal_heading = gtk::Label::new(Some("Legal"));
+    legal_heading.set_halign(gtk::Align::Start);
+    legal_heading.add_css_class("heading");
+    let legal_text = gtk::Label::new(Some(
+        "SIOV is distributed under the GNU General Public License, version 3 only.",
+    ));
+    legal_text.set_halign(gtk::Align::Start);
+    legal_text.set_xalign(0.0);
+    legal_text.set_wrap(true);
+    let license_link = gtk::LinkButton::with_label(LICENSE_URL, "View SIOV license");
+    license_link.set_halign(gtk::Align::Start);
+    let gpl_link = gtk::LinkButton::with_label(GPL_URL, "GNU GPL version 3.0");
+    gpl_link.set_halign(gtk::Align::Start);
+
+    content.append(&name);
+    content.append(&version);
+    content.append(&details);
+    content.append(&issue_link);
+    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    content.append(&legal_heading);
+    content.append(&legal_text);
+    content.append(&license_link);
+    content.append(&gpl_link);
+    dialog.content_area().append(&content);
+    dialog.connect_response(|dialog, _| dialog.close());
+    dialog.present();
+}
+
+fn theme_preference_path() -> Option<std::path::PathBuf> {
+    let config_dir = env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))?;
+    Some(config_dir.join("siov").join("appearance"))
+}
+
+fn load_theme_preference() -> Option<bool> {
+    let preference = fs::read_to_string(theme_preference_path()?).ok()?;
+    match preference.trim() {
+        "dark" => Some(true),
+        "light" => Some(false),
+        _ => None,
+    }
+}
+
+fn save_theme_preference(dark_mode: bool) {
+    let Some(path) = theme_preference_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let value = if dark_mode { "dark\n" } else { "light\n" };
+    let _ = fs::write(path, value);
+}
+
+fn apply_saved_theme_preference() {
+    let (Some(dark_mode), Some(settings)) = (load_theme_preference(), gtk::Settings::default()) else {
+        return;
+    };
+    settings.set_property("gtk-application-prefer-dark-theme", dark_mode);
+}
+
 fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_data(
         ".siov-page { background: @theme_bg_color; }\
-         .page-title { font-size: 23pt; font-weight: 700; }\
          .dim-label { color: alpha(@theme_fg_color, 0.66); }\
          .filter-expander { padding: 8px 12px; border: 1px solid alpha(@theme_fg_color, 0.12); border-radius: 12px; }\
          .list-panel { background: alpha(@theme_fg_color, 0.035); border: 1px solid alpha(@theme_fg_color, 0.12); border-radius: 12px; }\
@@ -798,8 +987,7 @@ fn create_file_row(path: &PathBuf) -> (gtk::Grid, FileRow) {
     let result = numeric_label("—");
     let saved = numeric_label("—");
     let status = gtk::Label::new(Some("Ready"));
-    status.set_width_chars(16);
-    status.set_halign(gtk::Align::Start);
+    set_status_column(&status);
     status.add_css_class("status-label");
 
     row.attach(&file_column, 0, 0, 1, 1);
@@ -812,11 +1000,23 @@ fn create_file_row(path: &PathBuf) -> (gtk::Grid, FileRow) {
 
 fn numeric_label(value: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(value));
-    label.set_width_chars(10);
-    label.set_halign(gtk::Align::End);
-    label.set_xalign(1.0);
+    set_numeric_column(&label);
     label.add_css_class("numeric");
     label
+}
+
+fn set_numeric_column(label: &gtk::Label) {
+    label.set_width_chars(10);
+    label.set_size_request(92, -1);
+    label.set_halign(gtk::Align::End);
+    label.set_xalign(1.0);
+}
+
+fn set_status_column(label: &gtk::Label) {
+    label.set_width_chars(16);
+    label.set_size_request(112, -1);
+    label.set_halign(gtk::Align::Start);
+    label.set_xalign(0.0);
 }
 
 fn update_row(state: &Rc<RefCell<UiState>>, result: &FileResult) {

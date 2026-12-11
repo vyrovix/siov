@@ -10,6 +10,11 @@ gtk4 = "0.11.5"
 oxipng = { version = "10.2.1", default-features = false, features = ["parallel", "zopfli", "sanity-checks"] }
 rayon = "1.12.0"
 
+[profile.debug]
+inherits = "dev"
+debug = true
+opt-level = 1
+
 [profile.fullnative]
 inherits = "release"
 lto = true

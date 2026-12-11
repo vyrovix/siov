@@ -4,17 +4,30 @@ A lightweight Rust PNG optimizer that recursively scans directories and processe
 
 > **Development status:** SIOV is an early-stage project. Its scan directory is currently configured directly in `src/main.rs`; it does not yet provide command-line arguments or a graphical interface.
 
-## What it does
+## What It Does
 
 - Recursively searches the configured directory and its subdirectories for PNG files.
 - Processes discovered files concurrently using Rayon. Reads and writes from a cache located in `~/.cache/siov/`; if a file has already been optimized with the must recent oxipng version it is skipped.
 - Optimizes images with Oxipng's maximum-compression options.
 - Writes an optimized image over the original only if the optimized PNG is smaller.
 
+## What Should You Use This Image Optimizer?
+
+**Upsides**
+- It updates the file(s) you picked without overwriting important data (Last Access Time, Last Modification Time, Creation Time). The modification & creation time is kept, so optimizing a folder/image does not reshuffle a photo library sorted by date. Nothing extra is added; no copy next to it, no "-optimized" or similar suffix.
+- Images stay local on your machine. They aren't sent anywhere.
+- You can optimize specific PNGs, a folder of them, or every PNG on your device each PNG compression job receives its own thread.
+- SIOV tells you exactly how many bytes were saved per PNG and overall, along with percentages.
+
+**Downsides**
+- The only image format currently supported is PNG.
+- It takes a **long** time to optimize PNGs, especially large-complicated PNGs.
+- This project is still in its early stages; things may change and bugs will happen.
+
 ## Requirements
 
 - A Rust toolchain that supports the Rust 2024 edition.
-- GTK 4 development files: `gtk4` is listed as a Cargo dependency in the current project manifest, even though the current `main.rs` does not yet use it. It may be used later for adding a graphical interface; remove if it causes issues for you.
+- GTK 4 development files: `gtk4` is listed as a Cargo dependency in the project manifest, even though it's currently not used. It may be used later for adding a graphical interface; remove if it causes issues for you.
 
 ## Build and run
 
@@ -31,7 +44,6 @@ cargo run --release
 ```
 
 Device-specific optimized build:
-
 ```sh
 cargo build --profile fullnative
 cargo run --profile fullnative

@@ -3,12 +3,12 @@ use crate::compression::{
     format_size, process_files, CompressionSummary, FileResult, ProcessStatus,
 };
 use crate::filters::{scan_paths, FilterConfig, ScanReport};
+use adw::prelude::*;
 use gtk4 as gtk;
 use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
-use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -20,7 +20,6 @@ use std::time::Duration;
 
 const APPLICATION_ID: &str = "io.github.vyrovix.siov";
 const ISSUE_URL: &str = "https://github.com/vyrovix/siov/issues/new";
-const LICENSE_URL: &str = "https://github.com/vyrovix/siov/blob/main/LICENSE";
 const GPL_URL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
 
 struct FileRow {
@@ -40,13 +39,48 @@ struct UiState {
     completed: usize,
 }
 
+#[derive(Clone)]
+struct GuiPreferences {
+    include_patterns: Rc<RefCell<String>>,
+    exclude_patterns: Rc<RefCell<String>>,
+    include_hidden: Rc<Cell<bool>>,
+    dry_run: Rc<Cell<bool>>,
+}
+
+impl GuiPreferences {
+    fn from_options(options: &CliOptions) -> Self {
+        Self {
+            include_patterns: Rc::new(RefCell::new(options.include_patterns.join(", "))),
+            exclude_patterns: Rc::new(RefCell::new(options.exclude_patterns.join(", "))),
+            include_hidden: Rc::new(Cell::new(options.include_hidden)),
+            dry_run: Rc::new(Cell::new(options.dry_run)),
+        }
+    }
+
+    fn filter_config(&self) -> FilterConfig {
+        FilterConfig::new(
+            split_patterns(&self.include_patterns.borrow()),
+            split_patterns(&self.exclude_patterns.borrow()),
+            !self.include_hidden.get(),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 enum UiMessage {
     FileCompleted(FileResult),
     ProcessCompleted(CompressionSummary),
 }
 
 pub fn run(options: CliOptions) {
-    let application = gtk::Application::builder()
+    let application = adw::Application::builder()
         .application_id(APPLICATION_ID)
         .build();
     let startup_options = options.clone();
@@ -56,83 +90,108 @@ pub fn run(options: CliOptions) {
     application.run();
 }
 
-fn build_window(application: &gtk::Application, options: CliOptions) {
+fn build_window(application: &adw::Application, options: CliOptions) {
     apply_saved_theme_preference();
     install_css();
 
-    let window = gtk::ApplicationWindow::builder()
+    let window = adw::ApplicationWindow::builder()
         .application(application)
         .title("SIOV")
-        .default_width(980)
-        .default_height(700)
+        .default_width(1080)
+        .default_height(740)
         .build();
-    window.set_size_request(620, 460);
+    window.set_size_request(720, 520);
 
     let state = Rc::new(RefCell::new(UiState::default()));
+    let preferences = GuiPreferences::from_options(&options);
 
-    let header = gtk::HeaderBar::new();
-    let title = gtk::Label::new(Some("SIOV"));
-    title.add_css_class("title");
+    // Keep the main workspace focused, with global actions in the GNOME
+    // application menu just as Butter does.
+    let toolbar = adw::ToolbarView::new();
+    toolbar.set_top_bar_style(adw::ToolbarStyle::Flat);
+    let header = adw::HeaderBar::new();
+    let title = adw::WindowTitle::new("SIOV", "");
     header.set_title_widget(Some(&title));
 
-    let add_images_button = gtk::Button::from_icon_name("image-x-generic-symbolic");
-    add_images_button.set_tooltip_text(Some("Add PNG images"));
+    let add_images_button = gtk::Button::from_icon_name("list-add-symbolic");
+    add_images_button.set_tooltip_text(Some("Add PNG images (Ctrl+O)"));
+    add_images_button.add_css_class("flat");
     let add_folder_button = gtk::Button::from_icon_name("folder-open-symbolic");
-    add_folder_button.set_tooltip_text(Some("Add a folder"));
-    let optimize_button = gtk::Button::with_label("Optimize");
+    add_folder_button.set_tooltip_text(Some("Add a folder (Ctrl+Shift+O)"));
+    add_folder_button.add_css_class("flat");
+    let optimize_button = gtk::Button::with_label(if preferences.dry_run.get() {
+        "Preview"
+    } else {
+        "Optimize"
+    });
     optimize_button.add_css_class("suggested-action");
     optimize_button.set_sensitive(false);
+
+    let menu_model = gio::Menu::new();
+    menu_model.append(Some("Preferences"), Some("app.preferences"));
+    menu_model.append(Some("Keyboard Shortcuts"), Some("app.shortcuts"));
+    menu_model.append(Some("Getting Started"), Some("app.getting-started"));
+    menu_model.append(Some("About SIOV"), Some("app.about"));
 
     let menu_button = gtk::MenuButton::new();
     menu_button.set_icon_name("open-menu-symbolic");
     menu_button.set_tooltip_text(Some("Main menu"));
-    let menu_popover = gtk::Popover::new();
-    let menu_content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    menu_content.set_margin_top(6);
-    menu_content.set_margin_bottom(6);
-    menu_content.set_margin_start(6);
-    menu_content.set_margin_end(6);
-    let preferences_button = gtk::Button::with_label("Preferences");
-    preferences_button.set_halign(gtk::Align::Fill);
-    preferences_button.set_has_frame(false);
-    let about_button = gtk::Button::with_label("About SIOV");
-    about_button.set_halign(gtk::Align::Fill);
-    about_button.set_has_frame(false);
-    menu_content.append(&preferences_button);
-    menu_content.append(&about_button);
-    menu_popover.set_child(Some(&menu_content));
-    menu_button.set_popover(Some(&menu_popover));
+    menu_button.set_menu_model(Some(&menu_model));
+    menu_button.add_css_class("flat");
 
+    let preferences_action = gio::SimpleAction::new("preferences", None);
     {
         let parent = window.downgrade();
-        let popover = menu_popover.downgrade();
-        preferences_button.connect_clicked(move |_| {
-            if let Some(popover) = popover.upgrade() {
-                popover.popdown();
-            }
+        let preferences = preferences.clone();
+        let optimize_button = optimize_button.clone();
+        preferences_action.connect_activate(move |_, _| {
             if let Some(parent) = parent.upgrade() {
-                show_preferences_dialog(&parent);
+                show_preferences_dialog(&parent, &preferences, &optimize_button);
             }
         });
     }
+    application.add_action(&preferences_action);
+    application.set_accels_for_action("app.preferences", &["<Primary>comma"]);
+
+    let shortcuts_action = gio::SimpleAction::new("shortcuts", None);
     {
         let parent = window.downgrade();
-        let popover = menu_popover.downgrade();
-        about_button.connect_clicked(move |_| {
-            if let Some(popover) = popover.upgrade() {
-                popover.popdown();
+        shortcuts_action.connect_activate(move |_, _| {
+            if let Some(parent) = parent.upgrade() {
+                show_shortcuts_dialog(&parent);
             }
+        });
+    }
+    application.add_action(&shortcuts_action);
+    application.set_accels_for_action("app.shortcuts", &["<Primary>question"]);
+
+    let getting_started_action = gio::SimpleAction::new("getting-started", None);
+    {
+        let parent = window.downgrade();
+        getting_started_action.connect_activate(move |_, _| {
+            if let Some(parent) = parent.upgrade() {
+                show_getting_started_dialog(&parent);
+            }
+        });
+    }
+    application.add_action(&getting_started_action);
+
+    let about_action = gio::SimpleAction::new("about", None);
+    {
+        let parent = window.downgrade();
+        about_action.connect_activate(move |_, _| {
             if let Some(parent) = parent.upgrade() {
                 show_about_dialog(&parent);
             }
         });
     }
+    application.add_action(&about_action);
 
     header.pack_start(&add_images_button);
     header.pack_start(&add_folder_button);
     header.pack_end(&optimize_button);
     header.pack_end(&menu_button);
-    window.set_titlebar(Some(&header));
+    toolbar.add_top_bar(&header);
 
     let page = gtk::Box::new(gtk::Orientation::Vertical, 16);
     page.set_margin_top(22);
@@ -141,67 +200,13 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
     page.set_margin_end(24);
     page.add_css_class("siov-page");
 
-    let filters_expander = gtk::Expander::new(Some("Filtering options"));
-    filters_expander.add_css_class("filter-expander");
-    let filter_grid = gtk::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(10)
-        .build();
-    filter_grid.set_margin_top(12);
-    filter_grid.set_margin_bottom(8);
-    filter_grid.set_margin_start(8);
-    filter_grid.set_margin_end(8);
-
-    let include_label = gtk::Label::new(Some("Include patterns"));
-    include_label.set_halign(gtk::Align::Start);
-    include_label.add_css_class("dim-label");
-    let include_entry = gtk::Entry::new();
-    include_entry.set_hexpand(true);
-    include_entry.set_placeholder_text(Some("*.png, **/exports/*.png"));
-    include_entry.set_text(&options.include_patterns.join(", "));
-    include_entry.set_tooltip_text(Some(
-        "Optional comma-separated glob patterns. Only matching PNG paths are scanned.",
-    ));
-
-    let exclude_label = gtk::Label::new(Some("Exclude patterns"));
-    exclude_label.set_halign(gtk::Align::Start);
-    exclude_label.add_css_class("dim-label");
-    let exclude_entry = gtk::Entry::new();
-    exclude_entry.set_hexpand(true);
-    exclude_entry.set_placeholder_text(Some("Backups/, **/thumbnails/**"));
-    exclude_entry.set_text(&options.exclude_patterns.join(", "));
-    exclude_entry.set_tooltip_text(Some(
-        "Optional comma-separated glob patterns. Excluded directories are not traversed.",
-    ));
-
-    let filter_note = gtk::Label::new(Some("Filters are applied when images or folders are added."));
-    filter_note.set_halign(gtk::Align::Start);
-    filter_note.add_css_class("dim-label");
-    let hidden_check = gtk::CheckButton::with_label("Skip hidden folders");
-    hidden_check.set_active(!options.include_hidden);
-    hidden_check.set_halign(gtk::Align::Start);
-    let dry_run_check = gtk::CheckButton::with_label("Preview only — do not modify files");
-    dry_run_check.set_active(options.dry_run);
-    dry_run_check.set_halign(gtk::Align::Start);
-    optimize_button.set_label(if options.dry_run { "Preview" } else { "Optimize" });
-    {
-        let optimize_button = optimize_button.clone();
-        dry_run_check.connect_toggled(move |check| {
-            optimize_button.set_label(if check.is_active() { "Preview" } else { "Optimize" });
-        });
-    }
-
-    filter_grid.attach(&include_label, 0, 0, 1, 1);
-    filter_grid.attach(&include_entry, 1, 0, 1, 1);
-    filter_grid.attach(&exclude_label, 0, 1, 1, 1);
-    filter_grid.attach(&exclude_entry, 1, 1, 1, 1);
-    filter_grid.attach(&hidden_check, 1, 2, 1, 1);
-    filter_grid.attach(&dry_run_check, 1, 3, 1, 1);
-    filter_grid.attach(&filter_note, 1, 4, 1, 1);
-    filters_expander.set_child(Some(&filter_grid));
-    page.append(&filters_expander);
+    let workspace_heading = gtk::Label::new(Some("Images"));
+    workspace_heading.set_halign(gtk::Align::Start);
+    workspace_heading.add_css_class("title-2");
+    page.append(&workspace_heading);
 
     let list_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    list_panel.add_css_class("card");
     list_panel.add_css_class("list-panel");
     list_panel.set_vexpand(true);
 
@@ -246,21 +251,13 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
     let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
     separator.set_hexpand(true);
     list.attach(&separator, 0, 1, 5, 1);
-    let empty_state = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    empty_state.set_valign(gtk::Align::Center);
-    empty_state.set_halign(gtk::Align::Center);
-    empty_state.set_margin_top(52);
-    empty_state.set_margin_bottom(52);
-    let empty_icon = gtk::Image::from_icon_name("image-x-generic-symbolic");
-    empty_icon.set_pixel_size(44);
-    empty_icon.add_css_class("dim-label");
-    let empty_title = gtk::Label::new(Some("No images added"));
-    empty_title.add_css_class("empty-title");
-    let empty_hint = gtk::Label::new(Some("Add PNG images or choose a folder to get started."));
-    empty_hint.add_css_class("dim-label");
-    empty_state.append(&empty_icon);
-    empty_state.append(&empty_title);
-    empty_state.append(&empty_hint);
+    let empty_state = adw::StatusPage::builder()
+        .icon_name("image-x-generic-symbolic")
+        .title("No images added")
+        .description("Add PNG images or choose a folder to get started.")
+        .build();
+    empty_state.set_margin_top(28);
+    empty_state.set_margin_bottom(28);
     list.attach(&empty_state, 0, 2, 5, 1);
 
     let scroll = gtk::ScrolledWindow::builder()
@@ -302,7 +299,11 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
     footer.append(&clear_button);
     page.append(&footer);
 
-    window.set_child(Some(&page));
+    let clamp = adw::Clamp::new();
+    clamp.set_maximum_size(1120);
+    clamp.set_child(Some(&page));
+    toolbar.set_content(Some(&clamp));
+    window.set_content(Some(&toolbar));
 
     // Add image files using the native desktop file chooser.
     {
@@ -315,9 +316,7 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
         let files_value = files_value.clone();
         let optimize_button = optimize_button.clone();
         let clear_button = clear_button.clone();
-        let include_entry = include_entry.clone();
-        let exclude_entry = exclude_entry.clone();
-        let hidden_check = hidden_check.clone();
+        let preferences = preferences.clone();
         add_images_button.connect_clicked(move |_| {
             let chooser = gtk::FileChooserNative::new(
                 Some("Add PNG images"),
@@ -342,19 +341,13 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
             let files_value = files_value.clone();
             let optimize_button = optimize_button.clone();
             let clear_button = clear_button.clone();
-            let include_entry = include_entry.clone();
-            let exclude_entry = exclude_entry.clone();
-            let hidden_check = hidden_check.clone();
+            let preferences = preferences.clone();
             let chooser_keepalive = Rc::new(RefCell::new(Some(chooser.clone())));
             let chooser_keepalive_on_response = chooser_keepalive.clone();
             chooser.connect_response(move |dialog, response| {
                 if response == gtk::ResponseType::Accept {
                     let selected = selected_paths(dialog);
-                    let filters = filters_from_controls(
-                        &include_entry,
-                        &exclude_entry,
-                        &hidden_check,
-                    );
+                    let filters = preferences.filter_config();
                     begin_scan(
                         selected,
                         filters,
@@ -386,9 +379,7 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
         let files_value = files_value.clone();
         let optimize_button = optimize_button.clone();
         let clear_button = clear_button.clone();
-        let include_entry = include_entry.clone();
-        let exclude_entry = exclude_entry.clone();
-        let hidden_check = hidden_check.clone();
+        let preferences = preferences.clone();
         add_folder_button.connect_clicked(move |_| {
             let chooser = gtk::FileChooserNative::new(
                 Some("Add a folder"),
@@ -407,19 +398,13 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
             let files_value = files_value.clone();
             let optimize_button = optimize_button.clone();
             let clear_button = clear_button.clone();
-            let include_entry = include_entry.clone();
-            let exclude_entry = exclude_entry.clone();
-            let hidden_check = hidden_check.clone();
+            let preferences = preferences.clone();
             let chooser_keepalive = Rc::new(RefCell::new(Some(chooser.clone())));
             let chooser_keepalive_on_response = chooser_keepalive.clone();
             chooser.connect_response(move |dialog, response| {
                 if response == gtk::ResponseType::Accept {
                     let selected = selected_paths(dialog);
-                    let filters = filters_from_controls(
-                        &include_entry,
-                        &exclude_entry,
-                        &hidden_check,
-                    );
+                    let filters = preferences.filter_config();
                     begin_scan(
                         selected,
                         filters,
@@ -495,7 +480,7 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
         let clear_button_for_handler = clear_button.clone();
         let optimize_button_for_timeout = optimize_button.clone();
         let clear_button_for_timeout = clear_button.clone();
-        let dry_run_check = dry_run_check.clone();
+        let preferences = preferences.clone();
         optimize_button_signal.connect_clicked(move |_| {
             let paths = {
                 let mut state_ref = state.borrow_mut();
@@ -506,7 +491,7 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
                 state_ref.completed = 0;
                 state_ref.files.clone()
             };
-            let dry_run = dry_run_check.is_active();
+            let dry_run = preferences.dry_run.get();
             let total = paths.len();
             optimize_button_for_handler.set_sensitive(false);
             clear_button_for_handler.set_sensitive(false);
@@ -591,15 +576,20 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
         });
     }
 
+    register_button_action(application, "add-images", &add_images_button, &["<Primary>o"]);
+    register_button_action(
+        application,
+        "add-folder",
+        &add_folder_button,
+        &["<Primary><Shift>o"],
+    );
+    register_button_action(application, "optimize", &optimize_button, &["<Primary>Return"]);
+
     window.present();
 
     // `--gui PATH...` opens the window with the supplied files or folders preloaded.
     if !options.paths.is_empty() {
-        let filters = FilterConfig::new(
-            options.include_patterns,
-            options.exclude_patterns,
-            !options.include_hidden,
-        );
+        let filters = preferences.filter_config();
         begin_scan(
             options.paths,
             filters,
@@ -615,121 +605,334 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
     }
 }
 
-fn show_preferences_dialog(parent: &gtk::ApplicationWindow) {
-    let dialog = gtk::Dialog::builder()
-        .transient_for(parent)
-        .modal(true)
-        .title("Preferences")
-        .default_width(420)
+fn show_preferences_dialog(
+    parent: &adw::ApplicationWindow,
+    preferences: &GuiPreferences,
+    optimize_button: &gtk::Button,
+) {
+    let dialog = adw::PreferencesDialog::new();
+    dialog.set_title("Preferences");
+    dialog.set_search_enabled(false);
+
+    let page = adw::PreferencesPage::builder()
+        .title("General")
+        .icon_name("preferences-system-symbolic")
         .build();
-    dialog.add_button("Done", gtk::ResponseType::Close);
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 14);
-    content.set_margin_top(18);
-    content.set_margin_bottom(18);
-    content.set_margin_start(20);
-    content.set_margin_end(20);
+    let appearance_group = adw::PreferencesGroup::builder()
+        .title("Appearance")
+        .description("Choose how SIOV looks.")
+        .build();
+    let theme_model = gtk::StringList::new(&["Follow System", "Light", "Dark"]);
+    let theme_row = adw::ComboRow::new();
+    theme_row.set_title("Color Scheme");
+    theme_row.set_subtitle("Follow the desktop appearance or choose a theme");
+    theme_row.set_model(Some(&theme_model));
+    theme_row.set_selected(theme_preference_index(load_theme_preference().unwrap_or_default()));
+    theme_row.connect_selected_notify(|row| {
+        let preference = theme_preference_from_index(row.selected());
+        set_theme_preference(preference);
+        save_theme_preference(preference);
+    });
+    appearance_group.add(&theme_row);
+    page.add(&appearance_group);
 
-    let appearance_title = gtk::Label::new(Some("Appearance"));
-    appearance_title.set_halign(gtk::Align::Start);
-    appearance_title.add_css_class("heading");
+    let scanning_group = adw::PreferencesGroup::builder()
+        .title("Scanning")
+        .description("These rules are applied whenever you add images or folders.")
+        .build();
 
-    let appearance_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let appearance_text = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    appearance_text.set_hexpand(true);
-    let dark_mode_title = gtk::Label::new(Some("Dark mode"));
-    dark_mode_title.set_halign(gtk::Align::Start);
-    let dark_mode_description = gtk::Label::new(Some(
-        "Use a dark appearance for the SIOV interface.",
+    let include_entry = gtk::Entry::new();
+    include_entry.set_hexpand(true);
+    include_entry.set_width_chars(24);
+    include_entry.set_placeholder_text(Some("*.png, **/exports/*.png"));
+    include_entry.set_text(&preferences.include_patterns.borrow());
+    include_entry.set_tooltip_text(Some(
+        "Comma-separated glob patterns. Only matching PNG paths are scanned.",
     ));
-    dark_mode_description.set_halign(gtk::Align::Start);
-    dark_mode_description.add_css_class("dim-label");
-    dark_mode_description.set_wrap(true);
-    appearance_text.append(&dark_mode_title);
-    appearance_text.append(&dark_mode_description);
-
-    let dark_mode_switch = gtk::Switch::new();
-    dark_mode_switch.set_valign(gtk::Align::Center);
-    if let Some(settings) = gtk::Settings::default() {
-        let initial_value = load_theme_preference().unwrap_or_else(|| {
-            settings.property::<bool>("gtk-application-prefer-dark-theme")
+    let include_row = adw::ActionRow::builder()
+        .title("Include patterns")
+        .subtitle("Only scan matching PNG paths")
+        .build();
+    include_row.add_suffix(&include_entry);
+    scanning_group.add(&include_row);
+    {
+        let stored_patterns = preferences.include_patterns.clone();
+        include_entry.connect_changed(move |entry| {
+            *stored_patterns.borrow_mut() = entry.text().to_string();
         });
-        dark_mode_switch.set_active(initial_value);
-        let settings_for_switch = settings.clone();
-        dark_mode_switch.connect_active_notify(move |switch| {
-            let dark_mode = switch.is_active();
-            settings_for_switch.set_property("gtk-application-prefer-dark-theme", dark_mode);
-            save_theme_preference(dark_mode);
-        });
-    } else {
-        dark_mode_switch.set_sensitive(false);
-        dark_mode_description.set_text("Appearance preferences are unavailable on this display.");
     }
 
-    appearance_row.append(&appearance_text);
-    appearance_row.append(&dark_mode_switch);
-    content.append(&appearance_title);
-    content.append(&appearance_row);
-    dialog.content_area().append(&content);
-    dialog.connect_response(|dialog, _| dialog.close());
-    dialog.present();
+    let exclude_entry = gtk::Entry::new();
+    exclude_entry.set_hexpand(true);
+    exclude_entry.set_width_chars(24);
+    exclude_entry.set_placeholder_text(Some("Backups/, **/thumbnails/**"));
+    exclude_entry.set_text(&preferences.exclude_patterns.borrow());
+    exclude_entry.set_tooltip_text(Some(
+        "Comma-separated glob patterns. Matching directories are not traversed.",
+    ));
+    let exclude_row = adw::ActionRow::builder()
+        .title("Exclude patterns")
+        .subtitle("Skip matching files and directories")
+        .build();
+    exclude_row.add_suffix(&exclude_entry);
+    scanning_group.add(&exclude_row);
+    {
+        let stored_patterns = preferences.exclude_patterns.clone();
+        exclude_entry.connect_changed(move |entry| {
+            *stored_patterns.borrow_mut() = entry.text().to_string();
+        });
+    }
+
+    let hidden_switch = gtk::Switch::new();
+    hidden_switch.set_active(!preferences.include_hidden.get());
+    hidden_switch.set_valign(gtk::Align::Center);
+    let hidden_row = adw::ActionRow::builder()
+        .title("Skip hidden folders")
+        .subtitle("Do not scan folders whose names begin with a dot")
+        .build();
+    hidden_row.add_suffix(&hidden_switch);
+    hidden_row.set_activatable_widget(Some(&hidden_switch));
+    scanning_group.add(&hidden_row);
+    {
+        let include_hidden = preferences.include_hidden.clone();
+        hidden_switch.connect_active_notify(move |switch| {
+            include_hidden.set(!switch.is_active());
+        });
+    }
+    page.add(&scanning_group);
+
+    let processing_group = adw::PreferencesGroup::builder()
+        .title("Processing")
+        .description("Choose whether SIOV should write optimized images.")
+        .build();
+    let preview_switch = gtk::Switch::new();
+    preview_switch.set_active(preferences.dry_run.get());
+    preview_switch.set_valign(gtk::Align::Center);
+    let preview_row = adw::ActionRow::builder()
+        .title("Preview only")
+        .subtitle("Calculate savings without modifying files")
+        .build();
+    preview_row.add_suffix(&preview_switch);
+    preview_row.set_activatable_widget(Some(&preview_switch));
+    processing_group.add(&preview_row);
+    {
+        let dry_run = preferences.dry_run.clone();
+        let optimize_button = optimize_button.clone();
+        preview_switch.connect_active_notify(move |switch| {
+            let preview_only = switch.is_active();
+            dry_run.set(preview_only);
+            optimize_button.set_label(if preview_only { "Preview" } else { "Optimize" });
+        });
+    }
+    page.add(&processing_group);
+
+    dialog.add(&page);
+    dialog.present(Some(parent));
 }
 
-fn show_about_dialog(parent: &gtk::ApplicationWindow) {
-    let dialog = gtk::Dialog::builder()
-        .transient_for(parent)
-        .modal(true)
-        .title("About SIOV")
-        .default_width(440)
-        .build();
-    dialog.add_button("Close", gtk::ResponseType::Close);
+fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
+    let dialog = adw::PreferencesDialog::new();
+    dialog.set_title("Keyboard Shortcuts");
+    dialog.set_search_enabled(false);
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let page = adw::PreferencesPage::builder()
+        .title("Shortcuts")
+        .icon_name("preferences-desktop-keyboard-shortcuts-symbolic")
+        .build();
+    let group = adw::PreferencesGroup::builder()
+        .title("General")
+        .description("Keyboard shortcuts for common actions.")
+        .build();
+
+    for (title, accelerator) in [
+        ("Add images", "Ctrl+O"),
+        ("Add a folder", "Ctrl+Shift+O"),
+        ("Optimize / Preview", "Ctrl+Enter"),
+        ("Preferences", "Ctrl+,"),
+        ("Keyboard shortcuts", "Ctrl+?"),
+    ] {
+        let row = adw::ActionRow::builder().title(title).build();
+        let shortcut = gtk::Label::new(Some(accelerator));
+        shortcut.add_css_class("dim-label");
+        shortcut.add_css_class("numeric");
+        row.add_suffix(&shortcut);
+        group.add(&row);
+    }
+
+    page.add(&group);
+    dialog.add(&page);
+    dialog.present(Some(parent));
+}
+
+fn show_getting_started_dialog(parent: &adw::ApplicationWindow) {
+    // Butter's release notes call out guided onboarding; use an Adwaita
+    // carousel so SIOV's quick start feels like a short, native walkthrough.
+    let dialog = adw::Dialog::new();
+    dialog.set_title("Getting Started");
+    dialog.set_content_width(560);
+    dialog.set_content_height(500);
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 14);
     content.set_margin_top(20);
     content.set_margin_bottom(20);
-    content.set_margin_start(22);
-    content.set_margin_end(22);
+    content.set_margin_start(24);
+    content.set_margin_end(24);
 
-    let name = gtk::Label::new(Some("SIOV"));
-    name.add_css_class("title-1");
-    let version = gtk::Label::new(Some(&format!("Version {}", env!("CARGO_PKG_VERSION"))));
-    version.add_css_class("dim-label");
-    let details = gtk::Label::new(Some(
-        "A fast, Rust-native PNG optimizer powered by Oxipng. Images are processed locally, and an original is only replaced when the optimized result is smaller.",
-    ));
-    details.set_halign(gtk::Align::Start);
-    details.set_xalign(0.0);
-    details.set_wrap(true);
+    let carousel = adw::Carousel::new();
+    carousel.set_hexpand(true);
+    carousel.set_vexpand(true);
+    for (icon, title, description) in [
+        (
+            "image-x-generic-symbolic",
+            "Add images",
+            "Choose individual PNG images with the plus button in the header bar.",
+        ),
+        (
+            "folder-open-symbolic",
+            "Scan a folder",
+            "Choose a folder to recursively discover PNG images. Hidden folders are skipped by default.",
+        ),
+        (
+            "edit-find-symbolic",
+            "Filter your scan",
+            "Use Preferences to include matching paths or exclude folders such as backups and thumbnails.",
+        ),
+        (
+            "emblem-ok-symbolic",
+            "Preview or optimize",
+            "Preview estimates savings without changing files. Optimize writes an image only when the result is smaller.",
+        ),
+    ] {
+        let page = adw::StatusPage::builder()
+            .icon_name(icon)
+            .title(title)
+            .description(description)
+            .build();
+        page.set_margin_top(18);
+        page.set_margin_bottom(18);
+        carousel.append(&page);
+    }
 
-    let issue_link = gtk::LinkButton::with_label(ISSUE_URL, "Report an issue");
-    issue_link.set_halign(gtk::Align::Start);
+    let indicators = adw::CarouselIndicatorDots::new();
+    indicators.set_carousel(Some(&carousel));
+    indicators.set_halign(gtk::Align::Center);
 
-    let legal_heading = gtk::Label::new(Some("Legal"));
-    legal_heading.set_halign(gtk::Align::Start);
-    legal_heading.add_css_class("heading");
-    let legal_text = gtk::Label::new(Some(
-        "SIOV is distributed under the GNU General Public License, version 3 only.",
-    ));
-    legal_text.set_halign(gtk::Align::Start);
-    legal_text.set_xalign(0.0);
-    legal_text.set_wrap(true);
-    let license_link = gtk::LinkButton::with_label(LICENSE_URL, "View SIOV license");
-    license_link.set_halign(gtk::Align::Start);
-    let gpl_link = gtk::LinkButton::with_label(GPL_URL, "GNU GPL version 3.0");
-    gpl_link.set_halign(gtk::Align::Start);
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    footer.set_hexpand(true);
+    let back_button = gtk::Button::with_label("Back");
+    back_button.add_css_class("flat");
+    back_button.set_sensitive(false);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    let next_button = gtk::Button::with_label("Next");
+    next_button.add_css_class("suggested-action");
+    footer.append(&back_button);
+    footer.append(&spacer);
+    footer.append(&next_button);
 
-    content.append(&name);
-    content.append(&version);
-    content.append(&details);
-    content.append(&issue_link);
-    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    content.append(&legal_heading);
-    content.append(&legal_text);
-    content.append(&license_link);
-    content.append(&gpl_link);
-    dialog.content_area().append(&content);
-    dialog.connect_response(|dialog, _| dialog.close());
-    dialog.present();
+    let current_page = Rc::new(Cell::new(0_u32));
+    {
+        let current_page = current_page.clone();
+        let back_button = back_button.clone();
+        let next_button = next_button.clone();
+        carousel.connect_page_changed(move |carousel, index| {
+            current_page.set(index);
+            back_button.set_sensitive(index > 0);
+            next_button.set_label(if index + 1 >= carousel.n_pages() {
+                "Done"
+            } else {
+                "Next"
+            });
+        });
+    }
+    {
+        let carousel = carousel.clone();
+        let current_page = current_page.clone();
+        back_button.connect_clicked(move |_| {
+            let index = current_page.get();
+            if index > 0 {
+                let page = carousel.nth_page(index - 1);
+                carousel.scroll_to(&page, true);
+            }
+        });
+    }
+    {
+        let carousel = carousel.clone();
+        let current_page = current_page.clone();
+        let dialog = dialog.clone();
+        next_button.connect_clicked(move |_| {
+            let index = current_page.get();
+            if index + 1 >= carousel.n_pages() {
+                dialog.close();
+            } else {
+                let page = carousel.nth_page(index + 1);
+                carousel.scroll_to(&page, true);
+            }
+        });
+    }
+
+    content.append(&carousel);
+    content.append(&indicators);
+    content.append(&footer);
+    dialog.set_child(Some(&content));
+    dialog.present(Some(parent));
+}
+
+fn show_about_dialog(parent: &adw::ApplicationWindow) {
+    let dialog = adw::AboutDialog::builder()
+        .application_name("SIOV")
+        .application_icon("image-x-generic-symbolic")
+        .developer_name("SIOV Contributors")
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments("A fast, Rust-native PNG optimizer powered by Oxipng. Images are processed locally, and originals are only replaced when the optimized result is smaller.")
+        .website("https://github.com/vyrovix/siov")
+        .issue_url(ISSUE_URL)
+        .build();
+    dialog.set_license_type(gtk::License::Gpl30Only);
+    dialog.present(Some(parent));
+}
+
+fn register_button_action(
+    application: &adw::Application,
+    name: &str,
+    button: &gtk::Button,
+    accelerators: &[&str],
+) {
+    let action = gio::SimpleAction::new(name, None);
+    let button = button.downgrade();
+    action.connect_activate(move |_, _| {
+        if let Some(button) = button.upgrade() {
+            button.emit_clicked();
+        }
+    });
+    application.add_action(&action);
+    application.set_accels_for_action(&format!("app.{name}"), accelerators);
+}
+
+fn theme_preference_index(preference: ThemePreference) -> u32 {
+    match preference {
+        ThemePreference::System => 0,
+        ThemePreference::Light => 1,
+        ThemePreference::Dark => 2,
+    }
+}
+
+fn theme_preference_from_index(index: u32) -> ThemePreference {
+    match index {
+        1 => ThemePreference::Light,
+        2 => ThemePreference::Dark,
+        _ => ThemePreference::System,
+    }
+}
+
+fn set_theme_preference(preference: ThemePreference) {
+    let color_scheme = match preference {
+        ThemePreference::System => adw::ColorScheme::PreferLight,
+        ThemePreference::Light => adw::ColorScheme::ForceLight,
+        ThemePreference::Dark => adw::ColorScheme::ForceDark,
+    };
+    adw::StyleManager::default().set_color_scheme(color_scheme);
 }
 
 fn theme_preference_path() -> Option<std::path::PathBuf> {
@@ -739,52 +942,48 @@ fn theme_preference_path() -> Option<std::path::PathBuf> {
     Some(config_dir.join("siov").join("appearance"))
 }
 
-fn load_theme_preference() -> Option<bool> {
+fn load_theme_preference() -> Option<ThemePreference> {
     let preference = fs::read_to_string(theme_preference_path()?).ok()?;
     match preference.trim() {
-        "dark" => Some(true),
-        "light" => Some(false),
+        "system" => Some(ThemePreference::System),
+        "light" => Some(ThemePreference::Light),
+        "dark" => Some(ThemePreference::Dark),
         _ => None,
     }
 }
 
-fn save_theme_preference(dark_mode: bool) {
+fn save_theme_preference(preference: ThemePreference) {
     let Some(path) = theme_preference_path() else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let value = if dark_mode { "dark\n" } else { "light\n" };
+    let value = match preference {
+        ThemePreference::System => "system\n",
+        ThemePreference::Light => "light\n",
+        ThemePreference::Dark => "dark\n",
+    };
     let _ = fs::write(path, value);
 }
 
 fn apply_saved_theme_preference() {
-    let (Some(dark_mode), Some(settings)) = (load_theme_preference(), gtk::Settings::default()) else {
-        return;
-    };
-    settings.set_property("gtk-application-prefer-dark-theme", dark_mode);
+    set_theme_preference(load_theme_preference().unwrap_or_default());
 }
 
 fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_data(
-        ".siov-page { background: @theme_bg_color; }\
-         .dim-label { color: alpha(@theme_fg_color, 0.66); }\
-         .filter-expander { padding: 8px 12px; border: 1px solid alpha(@theme_fg_color, 0.12); border-radius: 12px; }\
-         .list-panel { background: alpha(@theme_fg_color, 0.035); border: 1px solid alpha(@theme_fg_color, 0.12); border-radius: 12px; }\
-         .table-heading { color: alpha(@theme_fg_color, 0.58); font-size: 9pt; font-weight: 700; }\
-         .file-row-cell { padding-top: 11px; padding-bottom: 11px; border-bottom: 1px solid alpha(@theme_fg_color, 0.08); }\
+        ".siov-page { background: transparent; }\
+         .list-panel { border-radius: 12px; }\
+         .table-heading { font-size: 9pt; font-weight: 700; }\
+         .file-row-cell { padding-top: 11px; padding-bottom: 11px; border-bottom: 1px solid alpha(@borders, 0.55); }\
          .file-name { font-weight: 600; }\
-         .file-path { color: alpha(@theme_fg_color, 0.58); font-size: 9pt; }\
-         .empty-title { font-size: 13pt; font-weight: 650; }\
-         .metric-card { background: alpha(@theme_fg_color, 0.045); border: 1px solid alpha(@theme_fg_color, 0.10); border-radius: 10px; padding: 11px 13px; }\
-         .metric-label { color: alpha(@theme_fg_color, 0.58); font-size: 8pt; font-weight: 700; }\
+         .file-path { font-size: 9pt; }\
+         .metric-card { padding: 11px 13px; }\
+         .metric-label { font-size: 8pt; font-weight: 700; }\
          .metric-value { font-size: 14pt; font-weight: 650; }\
-         .status-label { font-weight: 600; }\
-         .status-label.success { color: #2ec27e; }\
-         .status-label.accent { color: @accent_color; }\
-         .status-label.error { color: #e01b24; }",
+         .status-label { font-weight: 600; }",
     );
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
@@ -799,33 +998,24 @@ fn table_heading(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_halign(gtk::Align::Start);
     label.add_css_class("table-heading");
+    label.add_css_class("dim-label");
     label
 }
 
 fn metric_card(title: &str, initial_value: &str) -> (gtk::Box, gtk::Label) {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    card.add_css_class("card");
     card.add_css_class("metric-card");
     let heading = gtk::Label::new(Some(title));
     heading.set_halign(gtk::Align::Start);
     heading.add_css_class("metric-label");
+    heading.add_css_class("dim-label");
     let value = gtk::Label::new(Some(initial_value));
     value.set_halign(gtk::Align::Start);
     value.add_css_class("metric-value");
     card.append(&heading);
     card.append(&value);
     (card, value)
-}
-
-fn filters_from_controls(
-    include_entry: &gtk::Entry,
-    exclude_entry: &gtk::Entry,
-    hidden_check: &gtk::CheckButton,
-) -> FilterConfig {
-    FilterConfig::new(
-        split_patterns(&include_entry.text()),
-        split_patterns(&exclude_entry.text()),
-        hidden_check.is_active(),
-    )
 }
 
 fn split_patterns(value: &str) -> Vec<String> {
@@ -859,7 +1049,7 @@ fn begin_scan(
     filters: FilterConfig,
     state: &Rc<RefCell<UiState>>,
     list: &gtk::Grid,
-    empty_state: &gtk::Box,
+    empty_state: &adw::StatusPage,
     status_label: &gtk::Label,
     progress: &gtk::ProgressBar,
     files_value: &gtk::Label,
@@ -943,7 +1133,7 @@ fn add_scan_report(
     report: &ScanReport,
     state: &Rc<RefCell<UiState>>,
     list: &gtk::Grid,
-    empty_state: &gtk::Box,
+    empty_state: &adw::StatusPage,
 ) -> usize {
     if !report.files.is_empty() && empty_state.parent().is_some() {
         list.remove(empty_state);
@@ -991,6 +1181,7 @@ fn create_file_row(path: &PathBuf) -> FileRow {
     file_path.set_halign(gtk::Align::Start);
     file_path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     file_path.add_css_class("file-path");
+    file_path.add_css_class("dim-label");
     file_name.set_hexpand(true);
     file_path.set_hexpand(true);
     text_column.set_hexpand(true);

@@ -103,10 +103,7 @@ where
 {
     let version = oxipng_version();
     let cache_file = cache_path();
-    let cached = cache_file
-        .as_deref()
-        .map(load_cache)
-        .unwrap_or_default();
+    let cached = cache_file.as_deref().map(load_cache).unwrap_or_default();
     let current_version_hashes: HashSet<String> = cached
         .iter()
         .filter(|(_, cached_version)| cached_version.as_str() == version)
@@ -407,9 +404,7 @@ pub fn log_file_result(result: &FileResult, dry_run: bool) {
             "[{timestamp}] Already optimal: \"{path}\" ({})",
             format_size(u128::from(before))
         ),
-        ProcessStatus::Cached => println!(
-            "[{timestamp}] Skipped (already optimized): \"{path}\""
-        ),
+        ProcessStatus::Cached => println!("[{timestamp}] Skipped (already optimized): \"{path}\""),
         ProcessStatus::Larger => println!(
             "[{timestamp}] No size reduction: \"{path}\" ({})",
             format_size(u128::from(before))
@@ -442,9 +437,19 @@ pub fn print_summary(summary: &CompressionSummary, dry_run: bool) {
     println!("Already cached:        {}", summary.cached_files);
     println!("No size reduction:     {}", summary.larger_files);
     println!("Failed:                {}", summary.failed_files);
-    println!("Total before:          {}", format_size(summary.total_before));
-    println!("Total after:           {}", format_size(summary.total_after));
-    println!("Storage saved:         {} ({:.2}%)", format_size(summary.saved_bytes()), summary.savings_percent());
+    println!(
+        "Total before:          {}",
+        format_size(summary.total_before)
+    );
+    println!(
+        "Total after:           {}",
+        format_size(summary.total_after)
+    );
+    println!(
+        "Storage saved:         {} ({:.2}%)",
+        format_size(summary.saved_bytes()),
+        summary.savings_percent()
+    );
     if let Some(warning) = &summary.cache_warning {
         eprintln!("Warning: {warning}");
     }
@@ -504,12 +509,11 @@ mod tests {
     #[test]
     fn dry_run_does_not_change_image_bytes_or_modified_time() {
         const TINY_PNG: &[u8] = &[
-            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-            0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
-            0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x02, 0x00,
-            0x00, 0x05, 0x00, 0x01, 0xa5, 0xf6, 0x45, 0x40, 0x00, 0x00, 0x00, 0x00,
-            0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0xa5, 0xf6, 0x45, 0x40,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
         let path = temporary_file();
         fs::write(&path, TINY_PNG).unwrap();
@@ -520,7 +524,10 @@ mod tests {
 
         assert_ne!(outcome.result.status, ProcessStatus::Failed);
         assert_eq!(fs::read(&path).unwrap(), before_bytes);
-        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before_modified);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            before_modified
+        );
         assert!(outcome.cache_hash.is_none());
         fs::remove_file(path).unwrap();
     }

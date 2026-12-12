@@ -41,13 +41,17 @@ pub fn parse_args() -> Option<CliOptions> {
                 let Some(pattern) = args.next() else {
                     report_argument_error("--include requires a glob pattern");
                 };
-                options.include_patterns.push(pattern.to_string_lossy().into_owned());
+                options
+                    .include_patterns
+                    .push(pattern.to_string_lossy().into_owned());
             }
             "-e" | "--exclude" => {
                 let Some(pattern) = args.next() else {
                     report_argument_error("--exclude requires a glob pattern");
                 };
-                options.exclude_patterns.push(pattern.to_string_lossy().into_owned());
+                options
+                    .exclude_patterns
+                    .push(pattern.to_string_lossy().into_owned());
             }
             _ if value.starts_with("--include=") => {
                 options

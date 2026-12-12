@@ -1,13 +1,13 @@
 use crate::cli::CliOptions;
 use crate::compression::{
-    format_size, process_files, CompressionSummary, FileResult, ProcessStatus,
+    CompressionSummary, FileResult, ProcessStatus, format_size, process_files,
 };
-use crate::filters::{scan_paths, FilterConfig, ScanReport};
+use crate::filters::{FilterConfig, ScanReport, scan_paths};
 use adw::prelude::*;
-use gtk4 as gtk;
 use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
+use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env;
@@ -46,8 +46,14 @@ struct ExclusionPreference {
 }
 
 #[derive(Clone)]
+struct IncludePatternPreference {
+    pattern: String,
+    enabled: bool,
+}
+
+#[derive(Clone)]
 struct GuiPreferences {
-    include_patterns: Rc<RefCell<String>>,
+    include_patterns: Rc<RefCell<Vec<IncludePatternPreference>>>,
     exclude_patterns: Rc<RefCell<Vec<ExclusionPreference>>>,
     include_hidden: Rc<Cell<bool>>,
     dry_run: Rc<Cell<bool>>,
@@ -56,7 +62,17 @@ struct GuiPreferences {
 impl GuiPreferences {
     fn from_options(options: &CliOptions) -> Self {
         Self {
-            include_patterns: Rc::new(RefCell::new(options.include_patterns.join(", "))),
+            include_patterns: Rc::new(RefCell::new(
+                options
+                    .include_patterns
+                    .iter()
+                    .flat_map(|pattern| split_patterns(pattern))
+                    .map(|pattern| IncludePatternPreference {
+                        pattern,
+                        enabled: true,
+                    })
+                    .collect(),
+            )),
             exclude_patterns: Rc::new(RefCell::new(
                 options
                     .exclude_patterns
@@ -74,6 +90,13 @@ impl GuiPreferences {
     }
 
     fn filter_config(&self) -> FilterConfig {
+        let include_patterns = self
+            .include_patterns
+            .borrow()
+            .iter()
+            .filter(|include| include.enabled)
+            .map(|include| include.pattern.clone())
+            .collect();
         let exclude_patterns = self
             .exclude_patterns
             .borrow()
@@ -83,7 +106,7 @@ impl GuiPreferences {
             .collect();
 
         FilterConfig::new(
-            split_patterns(&self.include_patterns.borrow()),
+            include_patterns,
             exclude_patterns,
             !self.include_hidden.get(),
         )
@@ -559,19 +582,26 @@ fn build_window(application: &adw::Application, options: CliOptions) {
                             drop(state_ref);
                             progress.set_fraction(completed as f64 / total.max(1) as f64);
                             progress.set_text(Some(&format!("{completed} of {total}")));
-                            status_label.set_text(&format!(
-                                "Processed {completed} of {total} images…"
-                            ));
+                            status_label
+                                .set_text(&format!("Processed {completed} of {total} images…"));
                         }
                         Ok(UiMessage::ProcessCompleted(summary)) => {
                             saved_value.set_text(&format_size(summary.saved_bytes()));
                             reduction_value.set_text(&format!("{:.1}%", summary.savings_percent()));
-                            mode_value.set_text(if dry_run { "Preview complete" } else { "Complete" });
+                            mode_value.set_text(if dry_run {
+                                "Preview complete"
+                            } else {
+                                "Complete"
+                            });
                             progress.set_fraction(1.0);
                             progress.set_text(Some("Complete"));
                             status_label.set_text(&format!(
                                 "{} optimized · {} already optimal · {} failed{}",
-                                if dry_run { summary.previewed_files } else { summary.optimized_files },
+                                if dry_run {
+                                    summary.previewed_files
+                                } else {
+                                    summary.optimized_files
+                                },
                                 summary.already_optimal_files + summary.cached_files,
                                 summary.failed_files,
                                 if dry_run { " · no files changed" } else { "" }
@@ -600,14 +630,24 @@ fn build_window(application: &adw::Application, options: CliOptions) {
         });
     }
 
-    register_button_action(application, "add-images", &add_images_button, &["<Primary>o"]);
+    register_button_action(
+        application,
+        "add-images",
+        &add_images_button,
+        &["<Primary>o"],
+    );
     register_button_action(
         application,
         "add-folder",
         &add_folder_button,
         &["<Primary><Shift>o"],
     );
-    register_button_action(application, "optimize", &optimize_button, &["<Primary>Return"]);
+    register_button_action(
+        application,
+        "optimize",
+        &optimize_button,
+        &["<Primary>Return"],
+    );
 
     window.present();
 
@@ -647,15 +687,15 @@ fn show_preferences_dialog(
         .icon_name("preferences-system-symbolic")
         .build();
 
-    let appearance_group = adw::PreferencesGroup::builder()
-        .title("Appearance")
-        .build();
+    let appearance_group = adw::PreferencesGroup::builder().title("Appearance").build();
     let theme_model = gtk::StringList::new(&["Follow System", "Light", "Dark"]);
     let theme_row = adw::ComboRow::new();
     theme_row.set_title("Color Scheme");
     // Omitting a second line keeps this preference to a compact, single row.
     theme_row.set_model(Some(&theme_model));
-    theme_row.set_selected(theme_preference_index(load_theme_preference().unwrap_or_default()));
+    theme_row.set_selected(theme_preference_index(
+        load_theme_preference().unwrap_or_default(),
+    ));
     theme_row.connect_selected_notify(|row| {
         let preference = theme_preference_from_index(row.selected());
         set_theme_preference(preference);
@@ -669,26 +709,26 @@ fn show_preferences_dialog(
         .description("Choose which PNG files SIOV should scan.")
         .build();
 
-    let include_entry = gtk::Entry::new();
-    include_entry.set_hexpand(true);
-    include_entry.set_width_chars(22);
-    include_entry.set_placeholder_text(Some("*.png, **/exports/*.png"));
-    include_entry.set_text(&preferences.include_patterns.borrow());
-    include_entry.set_tooltip_text(Some(
-        "Comma-separated glob patterns. Only matching PNG paths are scanned.",
-    ));
-    let include_row = adw::ActionRow::builder()
-        .title("Include patterns")
-        .subtitle("Only scan matching PNG paths")
+    let include_add_row = adw::ActionRow::builder()
+        .title("Add Pattern…")
+        .activatable(true)
         .build();
-    include_row.add_suffix(&include_entry);
-    scanning_group.add(&include_row);
-    {
-        let stored_patterns = preferences.include_patterns.clone();
-        include_entry.connect_changed(move |entry| {
-            *stored_patterns.borrow_mut() = entry.text().to_string();
-        });
-    }
+    include_add_row.add_prefix(&gtk::Image::from_icon_name("list-add-symbolic"));
+    scanning_group.add(&include_add_row);
+
+    let include_expander = adw::ExpanderRow::builder()
+        .title("Include patterns")
+        .build();
+    let include_rows: Rc<RefCell<Vec<adw::ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
+    rebuild_include_pattern_rows(&include_expander, preferences, &include_rows);
+    scanning_group.add(&include_expander);
+    connect_include_pattern_add(
+        &include_add_row,
+        parent,
+        preferences,
+        &include_expander,
+        &include_rows,
+    );
 
     // Keep the add actions visible as full-width Butter-style rows. The
     // exclusion list itself remains expandable so it does not dominate the
@@ -697,8 +737,7 @@ fn show_preferences_dialog(
         .title("Excluded files and folders")
         .description("Add items to skip, then pause or remove individual exclusions.")
         .build();
-    let exclusion_rows: Rc<RefCell<Vec<adw::ActionRow>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    let exclusion_rows: Rc<RefCell<Vec<adw::ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
 
     let add_folder_row = adw::ActionRow::builder()
         .title("Add folder…")
@@ -714,9 +753,7 @@ fn show_preferences_dialog(
     add_png_row.add_prefix(&gtk::Image::from_icon_name("list-add-symbolic"));
     exclusions_group.add(&add_png_row);
 
-    let exclude_expander = adw::ExpanderRow::builder()
-        .title("Exclusion list")
-        .build();
+    let exclude_expander = adw::ExpanderRow::builder().title("Exclusion list").build();
     rebuild_exclusion_rows(&exclude_expander, preferences, &exclusion_rows);
     exclusions_group.add(&exclude_expander);
     connect_exclusion_picker(
@@ -784,13 +821,233 @@ fn show_preferences_dialog(
     dialog.present(Some(parent));
 }
 
+fn include_pattern_summary(patterns: &[IncludePatternPreference]) -> String {
+    let active = patterns.iter().filter(|pattern| pattern.enabled).count();
+    let paused = patterns.len().saturating_sub(active);
+    match (active, paused) {
+        (0, 0) => "No include patterns · all PNG files are eligible".to_owned(),
+        (active, 0) => format!(
+            "{active} active pattern{}",
+            if active == 1 { "" } else { "s" }
+        ),
+        (0, paused) => format!(
+            "All PNG files eligible · {paused} paused pattern{}",
+            if paused == 1 { "" } else { "s" }
+        ),
+        (active, paused) => format!("{active} active · {paused} paused"),
+    }
+}
+
+fn rebuild_include_pattern_rows(
+    expander: &adw::ExpanderRow,
+    preferences: &GuiPreferences,
+    rows: &Rc<RefCell<Vec<adw::ActionRow>>>,
+) {
+    for row in rows.borrow_mut().drain(..) {
+        expander.remove(&row);
+    }
+
+    let patterns = preferences.include_patterns.borrow().clone();
+    expander.set_subtitle(&include_pattern_summary(&patterns));
+
+    if patterns.is_empty() {
+        let empty_row = adw::ActionRow::builder()
+            .title("No include patterns")
+            .subtitle("Add a glob pattern to limit which PNG paths are scanned.")
+            .build();
+        expander.add_row(&empty_row);
+        rows.borrow_mut().push(empty_row);
+        return;
+    }
+
+    for pattern in patterns {
+        let row = adw::ActionRow::builder()
+            .title(pattern.pattern.as_str())
+            .subtitle("Glob pattern")
+            .title_lines(1)
+            .subtitle_lines(1)
+            .use_markup(false)
+            .build();
+
+        let enabled_switch = gtk::Switch::new();
+        enabled_switch.set_active(pattern.enabled);
+        enabled_switch.set_valign(gtk::Align::Center);
+        enabled_switch.set_tooltip_text(Some("Enable or pause this include pattern"));
+        row.add_suffix(&enabled_switch);
+
+        let remove_button = gtk::Button::from_icon_name("user-trash-symbolic");
+        remove_button.add_css_class("flat");
+        remove_button.set_valign(gtk::Align::Center);
+        remove_button.set_tooltip_text(Some("Delete include pattern"));
+        row.add_suffix(&remove_button);
+
+        row.set_activatable_widget(Some(&enabled_switch));
+        expander.add_row(&row);
+        rows.borrow_mut().push(row);
+
+        let preferences_for_switch = preferences.clone();
+        let expander_for_switch = expander.downgrade();
+        let pattern_for_switch = pattern.pattern.clone();
+        enabled_switch.connect_active_notify(move |switch| {
+            {
+                let mut patterns = preferences_for_switch.include_patterns.borrow_mut();
+                if let Some(pattern) = patterns
+                    .iter_mut()
+                    .find(|pattern| pattern.pattern == pattern_for_switch)
+                {
+                    pattern.enabled = switch.is_active();
+                }
+            }
+
+            if let Some(expander) = expander_for_switch.upgrade() {
+                let patterns = preferences_for_switch.include_patterns.borrow().clone();
+                expander.set_subtitle(&include_pattern_summary(&patterns));
+            }
+        });
+
+        let preferences_for_remove = preferences.clone();
+        let expander_for_remove = expander.downgrade();
+        let rows_for_remove = Rc::downgrade(rows);
+        let pattern_for_remove = pattern.pattern;
+        remove_button.connect_clicked(move |_| {
+            preferences_for_remove
+                .include_patterns
+                .borrow_mut()
+                .retain(|pattern| pattern.pattern != pattern_for_remove);
+            if let (Some(expander), Some(rows)) =
+                (expander_for_remove.upgrade(), rows_for_remove.upgrade())
+            {
+                rebuild_include_pattern_rows(&expander, &preferences_for_remove, &rows);
+            }
+        });
+    }
+}
+
+fn connect_include_pattern_add(
+    row: &adw::ActionRow,
+    parent: &adw::ApplicationWindow,
+    preferences: &GuiPreferences,
+    expander: &adw::ExpanderRow,
+    rows: &Rc<RefCell<Vec<adw::ActionRow>>>,
+) {
+    let parent = parent.clone();
+    let preferences = preferences.clone();
+    let expander = expander.downgrade();
+    let rows = rows.clone();
+
+    row.connect_activated(move |_| {
+        let dialog = adw::Dialog::new();
+        dialog.set_title("Add Pattern");
+        dialog.set_content_width(500);
+        dialog.set_content_height(270);
+
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        content.set_margin_start(24);
+        content.set_margin_end(24);
+        content.set_margin_top(20);
+        content.set_margin_bottom(24);
+
+        let description = gtk::Label::new(Some(
+            "Only PNG paths matching this pattern will be included in scans. Use glob syntax such as *.png or **/exports/*.png.",
+        ));
+        description.set_wrap(true);
+        description.set_xalign(0.0);
+        description.add_css_class("dim-label");
+        content.append(&description);
+
+        let pattern_entry = gtk::Entry::new();
+        pattern_entry.set_hexpand(true);
+        pattern_entry.set_placeholder_text(Some("Pattern, e.g. **/exports/*.png"));
+        content.append(&pattern_entry);
+
+        let header = adw::HeaderBar::new();
+        let cancel_button = gtk::Button::with_label("Cancel");
+        cancel_button.add_css_class("flat");
+        let title = gtk::Label::new(Some("Add Pattern"));
+        title.add_css_class("heading");
+        header.set_title_widget(Some(&title));
+        header.pack_start(&cancel_button);
+
+        let add_button = gtk::Button::with_label("Add");
+        add_button.add_css_class("suggested-action");
+        add_button.set_sensitive(false);
+        header.pack_end(&add_button);
+
+        let dialog_content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        dialog_content.append(&header);
+        dialog_content.append(&content);
+        dialog.set_child(Some(&dialog_content));
+
+        {
+            let add_button = add_button.downgrade();
+            pattern_entry.connect_changed(move |entry| {
+                if let Some(add_button) = add_button.upgrade() {
+                    add_button.set_sensitive(!entry.text().trim().is_empty());
+                }
+            });
+        }
+
+        let dialog_for_cancel = dialog.downgrade();
+        cancel_button.connect_clicked(move |_| {
+            if let Some(dialog) = dialog_for_cancel.upgrade() {
+                dialog.close();
+            }
+        });
+
+        let dialog_for_add = dialog.downgrade();
+        let preferences_for_add = preferences.clone();
+        let expander_for_add = expander.clone();
+        let rows_for_add = rows.clone();
+        let pattern_entry_for_add = pattern_entry.clone();
+        add_button.connect_clicked(move |_| {
+            let pattern = pattern_entry_for_add.text().trim().to_owned();
+            if pattern.is_empty() {
+                return;
+            }
+
+            let mut patterns = preferences_for_add.include_patterns.borrow_mut();
+            if !patterns.iter().any(|existing| existing.pattern == pattern) {
+                patterns.push(IncludePatternPreference {
+                    pattern,
+                    enabled: true,
+                });
+            }
+            drop(patterns);
+
+            if let Some(expander) = expander_for_add.upgrade() {
+                rebuild_include_pattern_rows(
+                    &expander,
+                    &preferences_for_add,
+                    &rows_for_add,
+                );
+                expander.set_expanded(true);
+            }
+            if let Some(dialog) = dialog_for_add.upgrade() {
+                dialog.close();
+            }
+        });
+
+        pattern_entry.grab_focus();
+        dialog.present(Some(&parent));
+    });
+}
+
 fn exclusion_summary(exclusions: &[ExclusionPreference]) -> String {
-    let active = exclusions.iter().filter(|exclusion| exclusion.enabled).count();
+    let active = exclusions
+        .iter()
+        .filter(|exclusion| exclusion.enabled)
+        .count();
     let paused = exclusions.len().saturating_sub(active);
     match (active, paused) {
         (0, 0) => "No exclusions · add PNG images or folders".to_owned(),
-        (active, 0) => format!("{active} active exclusion{}", if active == 1 { "" } else { "s" }),
-        (0, paused) => format!("{paused} paused exclusion{}", if paused == 1 { "" } else { "s" }),
+        (active, 0) => format!(
+            "{active} active exclusion{}",
+            if active == 1 { "" } else { "s" }
+        ),
+        (0, paused) => format!(
+            "{paused} paused exclusion{}",
+            if paused == 1 { "" } else { "s" }
+        ),
         (active, paused) => format!("{active} active · {paused} paused"),
     }
 }
@@ -904,9 +1161,17 @@ fn connect_exclusion_picker(
 
     row.connect_activated(move |_| {
         let (title, action, accept_label) = if select_directories {
-            ("Exclude folders", gtk::FileChooserAction::SelectFolder, "Add folder")
+            (
+                "Exclude folders",
+                gtk::FileChooserAction::SelectFolder,
+                "Add folder",
+            )
         } else {
-            ("Exclude PNG images", gtk::FileChooserAction::Open, "Add PNG")
+            (
+                "Exclude PNG images",
+                gtk::FileChooserAction::Open,
+                "Add PNG",
+            )
         };
         let chooser = gtk::FileChooserNative::new(
             Some(title),
@@ -956,12 +1221,12 @@ fn connect_exclusion_picker(
                     }
                 }
                 drop(exclusions);
-/* TESTING BRUH
-                if let (Some(expander), Some(rows)) =
-                    (expander_weak.upgrade(), rows_weak.upgrade())
-                {
-                    rebuild_exclusion_rows(&expander, &preferences, &rows);
-*/
+                /* TESTING BRUH
+                                if let (Some(expander), Some(rows)) =
+                                    (expander_weak.upgrade(), rows_weak.upgrade())
+                                {
+                                    rebuild_exclusion_rows(&expander, &preferences, &rows);
+                */
                 if let Some(expander) = expander_weak.upgrade() {
                     rebuild_exclusion_rows(&expander, &preferences, &rows_for_response);
                     expander.set_expanded(true);
@@ -1105,7 +1370,11 @@ fn show_getting_started_dialog(parent: &adw::ApplicationWindow) {
         let step_label = step_label.clone();
         move |index: usize| {
             back_button.set_sensitive(index > 0);
-            next_button.set_label(if index + 1 == steps.len() { "Done" } else { "Next" });
+            next_button.set_label(if index + 1 == steps.len() {
+                "Done"
+            } else {
+                "Next"
+            });
             step_label.set_text(&format!("{} of {}", index + 1, steps.len()));
         }
     };
@@ -1140,7 +1409,9 @@ fn show_getting_started_dialog(parent: &adw::ApplicationWindow) {
     }
     {
         let dialog = dialog.clone();
-        close_button.connect_clicked(move |_| {dialog.close(); });
+        close_button.connect_clicked(move |_| {
+            dialog.close();
+        });
     }
 
     dialog.set_child(Some(&content));
@@ -1206,7 +1477,9 @@ fn set_theme_preference(preference: ThemePreference) {
 fn theme_preference_path() -> Option<std::path::PathBuf> {
     let config_dir = env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))?;
+        .or_else(|| {
+            env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+        })?;
     Some(config_dir.join("siov").join("appearance"))
 }
 
@@ -1355,44 +1628,49 @@ fn begin_scan(
     let files_value = files_value.clone();
     let optimize_button = optimize_button.clone();
     let clear_button = clear_button.clone();
-    glib::timeout_add_local(Duration::from_millis(55), move || match receiver.try_recv() {
-        Ok(report) => {
-            let added = add_scan_report(&report, &state, &list, &empty_state);
-            let count = state.borrow().files.len();
-            files_value.set_text(&count.to_string());
-            progress.set_fraction(1.0);
-            progress.set_text(Some("Scan complete"));
-            if report.warnings.is_empty() {
-                status_label.set_text(&format!(
-                    "Found {} PNG image(s) across {} folder(s); added {} new image(s).",
-                    report.files.len(), report.directories_scanned, added
-                ));
-            } else {
-                status_label.set_text(&format!(
-                    "Found {} PNG image(s); {} path warning(s).",
-                    report.files.len(), report.warnings.len()
-                ));
-                for warning in report.warnings {
-                    eprintln!("SIOV: {warning}");
+    glib::timeout_add_local(Duration::from_millis(55), move || {
+        match receiver.try_recv() {
+            Ok(report) => {
+                let added = add_scan_report(&report, &state, &list, &empty_state);
+                let count = state.borrow().files.len();
+                files_value.set_text(&count.to_string());
+                progress.set_fraction(1.0);
+                progress.set_text(Some("Scan complete"));
+                if report.warnings.is_empty() {
+                    status_label.set_text(&format!(
+                        "Found {} PNG image(s) across {} folder(s); added {} new image(s).",
+                        report.files.len(),
+                        report.directories_scanned,
+                        added
+                    ));
+                } else {
+                    status_label.set_text(&format!(
+                        "Found {} PNG image(s); {} path warning(s).",
+                        report.files.len(),
+                        report.warnings.len()
+                    ));
+                    for warning in report.warnings {
+                        eprintln!("SIOV: {warning}");
+                    }
                 }
+                state.borrow_mut().scanning = false;
+                let has_files = !state.borrow().files.is_empty();
+                optimize_button.set_sensitive(has_files);
+                clear_button.set_sensitive(has_files);
+                glib::ControlFlow::Break
             }
-            state.borrow_mut().scanning = false;
-            let has_files = !state.borrow().files.is_empty();
-            optimize_button.set_sensitive(has_files);
-            clear_button.set_sensitive(has_files);
-            glib::ControlFlow::Break
-        }
-        Err(mpsc::TryRecvError::Empty) => {
-            progress.pulse();
-            glib::ControlFlow::Continue
-        }
-        Err(mpsc::TryRecvError::Disconnected) => {
-            state.borrow_mut().scanning = false;
-            status_label.set_text("The folder scanner stopped unexpectedly.");
-            let has_files = !state.borrow().files.is_empty();
-            optimize_button.set_sensitive(has_files);
-            clear_button.set_sensitive(has_files);
-            glib::ControlFlow::Break
+            Err(mpsc::TryRecvError::Empty) => {
+                progress.pulse();
+                glib::ControlFlow::Continue
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                state.borrow_mut().scanning = false;
+                status_label.set_text("The folder scanner stopped unexpectedly.");
+                let has_files = !state.borrow().files.is_empty();
+                optimize_button.set_sensitive(has_files);
+                clear_button.set_sensitive(has_files);
+                glib::ControlFlow::Break
+            }
         }
     });
 }
@@ -1516,8 +1794,18 @@ fn update_row(state: &Rc<RefCell<UiState>>, result: &FileResult) {
     };
     let before = result.original_size.unwrap_or(0);
     let after = result.final_size.unwrap_or(before);
-    row.original.set_text(&result.original_size.map(|size| format_size(u128::from(size))).unwrap_or_else(|| "—".to_owned()));
-    row.result.set_text(&result.final_size.map(|size| format_size(u128::from(size))).unwrap_or_else(|| "—".to_owned()));
+    row.original.set_text(
+        &result
+            .original_size
+            .map(|size| format_size(u128::from(size)))
+            .unwrap_or_else(|| "—".to_owned()),
+    );
+    row.result.set_text(
+        &result
+            .final_size
+            .map(|size| format_size(u128::from(size)))
+            .unwrap_or_else(|| "—".to_owned()),
+    );
     let saved = before.saturating_sub(after);
     let saved_text = if saved > 0 {
         format_size(u128::from(saved))

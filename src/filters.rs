@@ -37,8 +37,7 @@ impl FilterConfig {
     }
 
     fn includes(&self, relative: &Path) -> bool {
-        self.include_patterns.is_empty()
-            || pattern_list_matches(&self.include_patterns, relative)
+        self.include_patterns.is_empty() || pattern_list_matches(&self.include_patterns, relative)
     }
 }
 
@@ -82,10 +81,7 @@ pub fn scan_paths(roots: &[PathBuf], filters: &FilterConfig) -> ScanReport {
         } else if root.is_dir() {
             // Treat the selected root folder like any other directory so a
             // rule added from the GUI can exclude that folder itself too.
-            let relative = root
-                .file_name()
-                .map(PathBuf::from)
-                .unwrap_or_default();
+            let relative = root.file_name().map(PathBuf::from).unwrap_or_default();
             if is_excluded(filters, &relative, root) {
                 report.ignored_items += 1;
             } else {
@@ -219,8 +215,8 @@ pub fn glob_matches(pattern: &str, value: &str) -> bool {
             value_index == value.len()
         } else if pattern[pattern_index] == '*' {
             let is_double_star = pattern.get(pattern_index + 1) == Some(&'*');
-            let has_directory_separator = is_double_star
-                && pattern.get(pattern_index + 2) == Some(&'/');
+            let has_directory_separator =
+                is_double_star && pattern.get(pattern_index + 2) == Some(&'/');
 
             if has_directory_separator {
                 // `**/` may match no directory levels, or any prefix ending
@@ -234,14 +230,7 @@ pub fn glob_matches(pattern: &str, value: &str) -> bool {
                     memo,
                 ) || (value_index..value.len()).any(|index| {
                     value[index] == '/'
-                        && matches_from(
-                            pattern,
-                            value,
-                            pattern_index + 3,
-                            index + 1,
-                            columns,
-                            memo,
-                        )
+                        && matches_from(pattern, value, pattern_index + 3, index + 1, columns, memo)
                 })
             } else {
                 let next_pattern_index = pattern_index + if is_double_star { 2 } else { 1 };
@@ -317,7 +306,10 @@ mod tests {
         assert!(glob_matches("**/Backups/**", "Pictures/Backups/old.png"));
         assert!(glob_matches("**/Backups/**", "Backups/"));
         assert!(glob_matches("exports/**/final.png", "exports/final.png"));
-        assert!(glob_matches("exports/**/final.png", "exports/2026/final.png"));
+        assert!(glob_matches(
+            "exports/**/final.png",
+            "exports/2026/final.png"
+        ));
         assert!(glob_matches("image?.png", "image1.png"));
         assert!(!glob_matches("image?.png", "image12.png"));
     }
@@ -332,11 +324,8 @@ mod tests {
         fs::write(root.join(".private/hidden.png"), b"png").unwrap();
         fs::write(root.join("notes.txt"), b"text").unwrap();
 
-        let filters = FilterConfig::new(
-            vec!["*.png".to_owned()],
-            vec!["Backups/".to_owned()],
-            true,
-        );
+        let filters =
+            FilterConfig::new(vec!["*.png".to_owned()], vec!["Backups/".to_owned()], true);
         let report = scan_paths(&[root.clone()], &filters);
 
         assert_eq!(report.files, vec![root.join("keep.png")]);
@@ -357,11 +346,7 @@ mod tests {
         )
         .unwrap();
 
-        let filters = FilterConfig::new(
-            Vec::new(),
-            vec!["**/thumbnails/**".to_owned()],
-            true,
-        );
+        let filters = FilterConfig::new(Vec::new(), vec!["**/thumbnails/**".to_owned()], true);
         let report = scan_paths(&[root.clone()], &filters);
 
         assert_eq!(report.files, vec![root.join("album/photo.png")]);
@@ -382,14 +367,13 @@ mod tests {
 
         let folder_pattern = format!("{}/**", excluded_folder.display());
         let file_pattern = root.join("exclude.png").to_string_lossy().into_owned();
-        let filters = FilterConfig::new(
-            Vec::new(),
-            vec![folder_pattern, file_pattern],
-            true,
-        );
+        let filters = FilterConfig::new(Vec::new(), vec![folder_pattern, file_pattern], true);
         let report = scan_paths(&[root.clone()], &filters);
 
-        assert_eq!(report.files, vec![root.join("Keep/keep.png"), root.join("other.png")]);
+        assert_eq!(
+            report.files,
+            vec![root.join("Keep/keep.png"), root.join("other.png")]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -400,11 +384,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("old.png"), b"png").unwrap();
 
-        let filters = FilterConfig::new(
-            Vec::new(),
-            vec!["**/Backups/**".to_owned()],
-            true,
-        );
+        let filters = FilterConfig::new(Vec::new(), vec!["**/Backups/**".to_owned()], true);
         let report = scan_paths(&[root.clone()], &filters);
 
         assert!(report.files.is_empty());

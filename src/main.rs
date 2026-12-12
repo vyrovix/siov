@@ -5,7 +5,7 @@ mod ui;
 
 use cli::CliOptions;
 use compression::{log_file_result, print_summary, process_files};
-use filters::{scan_paths, FilterConfig};
+use filters::{FilterConfig, scan_paths};
 
 fn main() {
     let Some(options) = cli::parse_args() else {

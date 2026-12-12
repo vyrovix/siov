@@ -20,7 +20,6 @@ use std::time::Duration;
 
 const APPLICATION_ID: &str = "io.github.vyrovix.siov";
 const ISSUE_URL: &str = "https://github.com/vyrovix/siov/issues/new";
-const GPL_URL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
 
 struct FileRow {
     original: gtk::Label,

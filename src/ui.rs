@@ -28,6 +28,7 @@ struct FileRow {
     result: gtk::Label,
     saved: gtk::Label,
     status: gtk::Label,
+    cells: Vec<gtk::Widget>,
 }
 
 #[derive(Default)]
@@ -204,11 +205,18 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
     list_panel.add_css_class("list-panel");
     list_panel.set_vexpand(true);
 
-    let column_header = gtk::Grid::builder().column_spacing(18).build();
-    column_header.set_margin_top(10);
-    column_header.set_margin_bottom(10);
-    column_header.set_margin_start(14);
-    column_header.set_margin_end(14);
+    // The header and every file row share one GtkGrid. GTK grids calculate
+    // column widths across all attached children, so headings and values use
+    // exactly the same column boundaries at every window size.
+    let list = gtk::Grid::builder()
+        .column_spacing(18)
+        .row_spacing(0)
+        .build();
+    list.set_hexpand(true);
+    list.set_vexpand(true);
+    list.set_margin_start(14);
+    list.set_margin_end(14);
+
     let name_heading = table_heading("image");
     let original_heading = table_heading("original");
     let result_heading = table_heading("result");
@@ -219,20 +227,25 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
         set_numeric_column(heading);
     }
     set_status_column(&status_heading);
-    column_header.set_hexpand(true);
-    column_header.attach(&name_heading, 0, 0, 1, 1);
-    column_header.attach(&original_heading, 1, 0, 1, 1);
-    column_header.attach(&result_heading, 2, 0, 1, 1);
-    column_header.attach(&saved_heading, 3, 0, 1, 1);
-    column_header.attach(&status_heading, 4, 0, 1, 1);
-    list_panel.append(&column_header);
+    for heading in [
+        &name_heading,
+        &original_heading,
+        &result_heading,
+        &saved_heading,
+        &status_heading,
+    ] {
+        heading.set_margin_top(10);
+        heading.set_margin_bottom(10);
+    }
+    list.attach(&name_heading, 0, 0, 1, 1);
+    list.attach(&original_heading, 1, 0, 1, 1);
+    list.attach(&result_heading, 2, 0, 1, 1);
+    list.attach(&saved_heading, 3, 0, 1, 1);
+    list.attach(&status_heading, 4, 0, 1, 1);
 
     let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
-    list_panel.append(&separator);
-
-    let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    list.set_hexpand(true);
-    list.set_vexpand(true);
+    separator.set_hexpand(true);
+    list.attach(&separator, 0, 1, 5, 1);
     let empty_state = gtk::Box::new(gtk::Orientation::Vertical, 8);
     empty_state.set_valign(gtk::Align::Center);
     empty_state.set_halign(gtk::Align::Center);
@@ -248,7 +261,7 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
     empty_state.append(&empty_icon);
     empty_state.append(&empty_title);
     empty_state.append(&empty_hint);
-    list.append(&empty_state);
+    list.attach(&empty_state, 0, 2, 5, 1);
 
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
@@ -445,11 +458,17 @@ fn build_window(application: &gtk::Application, options: CliOptions) {
             if state.processing || state.scanning {
                 return;
             }
+            for row in state.rows.values() {
+                for cell in &row.cells {
+                    list.remove(cell);
+                }
+            }
             state.files.clear();
             state.rows.clear();
             state.completed = 0;
-            remove_all_children(&list);
-            list.append(&empty_state);
+            if empty_state.parent().is_none() {
+                list.attach(&empty_state, 0, 2, 5, 1);
+            }
             files_value.set_text("0");
             saved_value.set_text("—");
             reduction_value.set_text("—");
@@ -755,7 +774,7 @@ fn install_css() {
          .filter-expander { padding: 8px 12px; border: 1px solid alpha(@theme_fg_color, 0.12); border-radius: 12px; }\
          .list-panel { background: alpha(@theme_fg_color, 0.035); border: 1px solid alpha(@theme_fg_color, 0.12); border-radius: 12px; }\
          .table-heading { color: alpha(@theme_fg_color, 0.58); font-size: 9pt; font-weight: 700; }\
-         .file-row { padding: 11px 14px; border-bottom: 1px solid alpha(@theme_fg_color, 0.08); }\
+         .file-row-cell { padding-top: 11px; padding-bottom: 11px; border-bottom: 1px solid alpha(@theme_fg_color, 0.08); }\
          .file-name { font-weight: 600; }\
          .file-path { color: alpha(@theme_fg_color, 0.58); font-size: 9pt; }\
          .empty-title { font-size: 13pt; font-weight: 650; }\
@@ -839,7 +858,7 @@ fn begin_scan(
     roots: Vec<PathBuf>,
     filters: FilterConfig,
     state: &Rc<RefCell<UiState>>,
-    list: &gtk::Box,
+    list: &gtk::Grid,
     empty_state: &gtk::Box,
     status_label: &gtk::Label,
     progress: &gtk::ProgressBar,
@@ -923,13 +942,11 @@ fn begin_scan(
 fn add_scan_report(
     report: &ScanReport,
     state: &Rc<RefCell<UiState>>,
-    list: &gtk::Box,
+    list: &gtk::Grid,
     empty_state: &gtk::Box,
 ) -> usize {
-    if !report.files.is_empty() {
-        if empty_state.parent().is_some() {
-            list.remove(empty_state);
-        }
+    if !report.files.is_empty() && empty_state.parent().is_some() {
+        list.remove(empty_state);
     }
 
     let mut added = 0;
@@ -938,25 +955,22 @@ fn add_scan_report(
         if state_ref.rows.contains_key(path) {
             continue;
         }
+
         let row = create_file_row(path);
-        list.append(&row.0);
+        // Row 0 contains headings and row 1 contains the heading separator.
+        let grid_row = state_ref.files.len() as i32 + 2;
+        for (column, cell) in row.cells.iter().enumerate() {
+            list.attach(cell, column as i32, grid_row, 1, 1);
+        }
         state_ref.files.push(path.clone());
-        state_ref.rows.insert(path.clone(), row.1);
+        state_ref.rows.insert(path.clone(), row);
         added += 1;
     }
     state.borrow_mut().files.sort();
     added
 }
 
-fn create_file_row(path: &PathBuf) -> (gtk::Grid, FileRow) {
-    let row = gtk::Grid::builder().column_spacing(18).build();
-    row.set_hexpand(true);
-    row.set_margin_top(2);
-    row.set_margin_bottom(2);
-    row.set_margin_start(14);
-    row.set_margin_end(14);
-    row.add_css_class("file-row");
-
+fn create_file_row(path: &PathBuf) -> FileRow {
     let file_column = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let icon = gtk::Image::from_icon_name("image-x-generic-symbolic");
     icon.set_pixel_size(24);
@@ -977,11 +991,15 @@ fn create_file_row(path: &PathBuf) -> (gtk::Grid, FileRow) {
     file_path.set_halign(gtk::Align::Start);
     file_path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     file_path.add_css_class("file-path");
+    file_name.set_hexpand(true);
+    file_path.set_hexpand(true);
+    text_column.set_hexpand(true);
     text_column.append(&file_name);
     text_column.append(&file_path);
     file_column.append(&icon);
     file_column.append(&text_column);
     file_column.set_hexpand(true);
+    file_column.add_css_class("file-row-cell");
 
     let original = numeric_label("—");
     let result = numeric_label("—");
@@ -990,12 +1008,25 @@ fn create_file_row(path: &PathBuf) -> (gtk::Grid, FileRow) {
     set_status_column(&status);
     status.add_css_class("status-label");
 
-    row.attach(&file_column, 0, 0, 1, 1);
-    row.attach(&original, 1, 0, 1, 1);
-    row.attach(&result, 2, 0, 1, 1);
-    row.attach(&saved, 3, 0, 1, 1);
-    row.attach(&status, 4, 0, 1, 1);
-    (row, FileRow { original, result, saved, status })
+    for cell in [&original, &result, &saved, &status] {
+        cell.add_css_class("file-row-cell");
+    }
+
+    let cells: Vec<gtk::Widget> = vec![
+        file_column.clone().upcast(),
+        original.clone().upcast(),
+        result.clone().upcast(),
+        saved.clone().upcast(),
+        status.clone().upcast(),
+    ];
+
+    FileRow {
+        original,
+        result,
+        saved,
+        status,
+        cells,
+    }
 }
 
 fn numeric_label(value: &str) -> gtk::Label {
@@ -1045,11 +1076,5 @@ fn update_row(state: &Rc<RefCell<UiState>>, result: &FileResult) {
         ProcessStatus::WouldOptimize => row.status.add_css_class("accent"),
         ProcessStatus::Failed => row.status.add_css_class("error"),
         _ => {}
-    }
-}
-
-fn remove_all_children(container: &gtk::Box) {
-    while let Some(child) = container.first_child() {
-        container.remove(&child);
     }
 }

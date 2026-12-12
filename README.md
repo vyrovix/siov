@@ -1,6 +1,6 @@
 # SIOV
 
-A lightweight Rust PNG optimizer that recursively scans directories and processes images in parallel using Oxipng, replacing originals only when the optimized files are smaller.
+**SIOV**, aka **Stupid Image Optimization** by **Vyrovix**, is a lightweight Rust PNG optimizer that recursively scans directories and processes images in parallel using Oxipng, replacing originals only when the optimized files are smaller.
 
 > **Development status:** SIOV is an early-stage project. Its scan directory is currently configured directly in `src/main.rs`; it does not yet provide command-line arguments or a graphical interface.
 
@@ -26,8 +26,10 @@ A lightweight Rust PNG optimizer that recursively scans directories and processe
 
 ## Requirements
 
-- A Rust toolchain that supports the Rust 2024 edition.
+- A Rust toolchain version 1.85 or newer for Rust 2024 edition support.
 - GTK 4 development files: `gtk4` is listed as a Cargo dependency in the project manifest, even though it's currently not used. It may be used later for adding a graphical interface; remove if it causes issues for you.
+- `Libadwaita 1.5 or newer is required.
+- `pkg-config` (or other compatible implementation such as `pkgconf`) so Cargo's native-library build scripts can locate GTK and libadwaita.
 
 ## Build and run
 

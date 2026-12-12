@@ -71,13 +71,26 @@ pub fn scan_paths(roots: &[PathBuf], filters: &FilterConfig) -> ScanReport {
                 .file_name()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| root.clone());
-            if has_png_extension(root) && filters.includes(&relative) && !filters.excludes(&relative) {
+            if has_png_extension(root)
+                && filters.includes(&relative)
+                && !is_excluded(filters, &relative, root)
+            {
                 found.insert(root.clone());
             } else {
                 report.ignored_items += 1;
             }
         } else if root.is_dir() {
-            pending.push((root.clone(), PathBuf::new()));
+            // Treat the selected root folder like any other directory so a
+            // rule added from the GUI can exclude that folder itself too.
+            let relative = root
+                .file_name()
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            if is_excluded(filters, &relative, root) {
+                report.ignored_items += 1;
+            } else {
+                pending.push((root.clone(), PathBuf::new()));
+            }
         } else {
             report
                 .warnings
@@ -120,17 +133,19 @@ pub fn scan_paths(roots: &[PathBuf], filters: &FilterConfig) -> ScanReport {
                     report.ignored_items += 1;
                     continue;
                 }
-                if filters.excludes(&relative) {
+                let entry_path = entry.path();
+                if is_excluded(filters, &relative, &entry_path) {
                     report.ignored_items += 1;
                     continue;
                 }
-                pending.push((entry.path(), relative));
+                pending.push((entry_path, relative));
             } else if file_type.is_file() {
+                let entry_path = entry.path();
                 if has_png_extension(Path::new(&name))
                     && filters.includes(&relative)
-                    && !filters.excludes(&relative)
+                    && !is_excluded(filters, &relative, &entry_path)
                 {
-                    found.insert(entry.path());
+                    found.insert(entry_path);
                 } else {
                     report.ignored_items += 1;
                 }
@@ -144,6 +159,10 @@ pub fn scan_paths(roots: &[PathBuf], filters: &FilterConfig) -> ScanReport {
     report.files = found.into_iter().collect();
     report.files.sort();
     report
+}
+
+fn is_excluded(filters: &FilterConfig, relative: &Path, absolute: &Path) -> bool {
+    filters.excludes(relative) || filters.excludes(absolute)
 }
 
 fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
@@ -348,6 +367,51 @@ mod tests {
         assert_eq!(report.files, vec![root.join("album/photo.png")]);
         assert_eq!(report.directories_scanned, 2);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn absolute_exclusions_target_selected_files_and_folders() {
+        let root = temporary_directory();
+        let excluded_folder = root.join("Skip");
+        fs::create_dir_all(root.join("Keep")).unwrap();
+        fs::create_dir_all(&excluded_folder).unwrap();
+        fs::write(root.join("Keep/keep.png"), b"png").unwrap();
+        fs::write(excluded_folder.join("folder-image.png"), b"png").unwrap();
+        fs::write(root.join("exclude.png"), b"png").unwrap();
+        fs::write(root.join("other.png"), b"png").unwrap();
+
+        let folder_pattern = format!("{}/**", excluded_folder.display());
+        let file_pattern = root.join("exclude.png").to_string_lossy().into_owned();
+        let filters = FilterConfig::new(
+            Vec::new(),
+            vec![folder_pattern, file_pattern],
+            true,
+        );
+        let report = scan_paths(&[root.clone()], &filters);
+
+        assert_eq!(report.files, vec![root.join("Keep/keep.png"), root.join("other.png")]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn selected_root_directory_can_be_excluded() {
+        let parent = temporary_directory();
+        let root = parent.join("Backups");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("old.png"), b"png").unwrap();
+
+        let filters = FilterConfig::new(
+            Vec::new(),
+            vec!["**/Backups/**".to_owned()],
+            true,
+        );
+        let report = scan_paths(&[root.clone()], &filters);
+
+        assert!(report.files.is_empty());
+        assert_eq!(report.directories_scanned, 0);
+        assert_eq!(report.ignored_items, 1);
+
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

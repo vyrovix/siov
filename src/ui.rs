@@ -40,9 +40,15 @@ struct UiState {
 }
 
 #[derive(Clone)]
+struct ExclusionPreference {
+    pattern: String,
+    enabled: bool,
+}
+
+#[derive(Clone)]
 struct GuiPreferences {
     include_patterns: Rc<RefCell<String>>,
-    exclude_patterns: Rc<RefCell<String>>,
+    exclude_patterns: Rc<RefCell<Vec<ExclusionPreference>>>,
     include_hidden: Rc<Cell<bool>>,
     dry_run: Rc<Cell<bool>>,
 }
@@ -51,16 +57,34 @@ impl GuiPreferences {
     fn from_options(options: &CliOptions) -> Self {
         Self {
             include_patterns: Rc::new(RefCell::new(options.include_patterns.join(", "))),
-            exclude_patterns: Rc::new(RefCell::new(options.exclude_patterns.join(", "))),
+            exclude_patterns: Rc::new(RefCell::new(
+                options
+                    .exclude_patterns
+                    .iter()
+                    .cloned()
+                    .map(|pattern| ExclusionPreference {
+                        pattern,
+                        enabled: true,
+                    })
+                    .collect(),
+            )),
             include_hidden: Rc::new(Cell::new(options.include_hidden)),
             dry_run: Rc::new(Cell::new(options.dry_run)),
         }
     }
 
     fn filter_config(&self) -> FilterConfig {
+        let exclude_patterns = self
+            .exclude_patterns
+            .borrow()
+            .iter()
+            .filter(|exclusion| exclusion.enabled)
+            .map(|exclusion| exclusion.pattern.clone())
+            .collect();
+
         FilterConfig::new(
             split_patterns(&self.include_patterns.borrow()),
-            split_patterns(&self.exclude_patterns.borrow()),
+            exclude_patterns,
             !self.include_hidden.get(),
         )
     }
@@ -613,6 +637,10 @@ fn show_preferences_dialog(
     let dialog = adw::PreferencesDialog::new();
     dialog.set_title("Preferences");
     dialog.set_search_enabled(false);
+    // Keep the preferences surface compact like other GNOME utilities. The
+    // page remains scrollable if the available window size is smaller.
+    dialog.set_content_width(620);
+    dialog.set_content_height(500);
 
     let page = adw::PreferencesPage::builder()
         .title("General")
@@ -621,12 +649,11 @@ fn show_preferences_dialog(
 
     let appearance_group = adw::PreferencesGroup::builder()
         .title("Appearance")
-        .description("Choose how SIOV looks.")
         .build();
     let theme_model = gtk::StringList::new(&["Follow System", "Light", "Dark"]);
     let theme_row = adw::ComboRow::new();
     theme_row.set_title("Color Scheme");
-    theme_row.set_subtitle("Follow the desktop appearance or choose a theme");
+    // Omitting a second line keeps this preference to a compact, single row.
     theme_row.set_model(Some(&theme_model));
     theme_row.set_selected(theme_preference_index(load_theme_preference().unwrap_or_default()));
     theme_row.connect_selected_notify(|row| {
@@ -639,12 +666,12 @@ fn show_preferences_dialog(
 
     let scanning_group = adw::PreferencesGroup::builder()
         .title("Scanning")
-        .description("These rules are applied whenever you add images or folders.")
+        .description("Choose which PNG files SIOV should scan.")
         .build();
 
     let include_entry = gtk::Entry::new();
     include_entry.set_hexpand(true);
-    include_entry.set_width_chars(24);
+    include_entry.set_width_chars(22);
     include_entry.set_placeholder_text(Some("*.png, **/exports/*.png"));
     include_entry.set_text(&preferences.include_patterns.borrow());
     include_entry.set_tooltip_text(Some(
@@ -663,26 +690,51 @@ fn show_preferences_dialog(
         });
     }
 
-    let exclude_entry = gtk::Entry::new();
-    exclude_entry.set_hexpand(true);
-    exclude_entry.set_width_chars(24);
-    exclude_entry.set_placeholder_text(Some("Backups/, **/thumbnails/**"));
-    exclude_entry.set_text(&preferences.exclude_patterns.borrow());
-    exclude_entry.set_tooltip_text(Some(
-        "Comma-separated glob patterns. Matching directories are not traversed.",
-    ));
-    let exclude_row = adw::ActionRow::builder()
-        .title("Exclude patterns")
-        .subtitle("Skip matching files and directories")
+    // Keep the add actions visible as full-width Butter-style rows. The
+    // exclusion list itself remains expandable so it does not dominate the
+    // Preferences page when users have many rules.
+    let exclusions_group = adw::PreferencesGroup::builder()
+        .title("Excluded files and folders")
+        .description("Add items to skip, then pause or remove individual exclusions.")
         .build();
-    exclude_row.add_suffix(&exclude_entry);
-    scanning_group.add(&exclude_row);
-    {
-        let stored_patterns = preferences.exclude_patterns.clone();
-        exclude_entry.connect_changed(move |entry| {
-            *stored_patterns.borrow_mut() = entry.text().to_string();
-        });
-    }
+    let exclusion_rows: Rc<RefCell<Vec<adw::ActionRow>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    let add_folder_row = adw::ActionRow::builder()
+        .title("Add folder…")
+        .activatable(true)
+        .build();
+    add_folder_row.add_prefix(&gtk::Image::from_icon_name("list-add-symbolic"));
+    exclusions_group.add(&add_folder_row);
+
+    let add_png_row = adw::ActionRow::builder()
+        .title("Add PNG image…")
+        .activatable(true)
+        .build();
+    add_png_row.add_prefix(&gtk::Image::from_icon_name("list-add-symbolic"));
+    exclusions_group.add(&add_png_row);
+
+    let exclude_expander = adw::ExpanderRow::builder()
+        .title("Exclusion list")
+        .build();
+    rebuild_exclusion_rows(&exclude_expander, preferences, &exclusion_rows);
+    exclusions_group.add(&exclude_expander);
+    connect_exclusion_picker(
+        &add_png_row,
+        parent,
+        preferences,
+        &exclude_expander,
+        &exclusion_rows,
+        false,
+    );
+    connect_exclusion_picker(
+        &add_folder_row,
+        parent,
+        preferences,
+        &exclude_expander,
+        &exclusion_rows,
+        true,
+    );
 
     let hidden_switch = gtk::Switch::new();
     hidden_switch.set_active(!preferences.include_hidden.get());
@@ -701,6 +753,7 @@ fn show_preferences_dialog(
         });
     }
     page.add(&scanning_group);
+    page.add(&exclusions_group);
 
     let processing_group = adw::PreferencesGroup::builder()
         .title("Processing")
@@ -729,6 +782,196 @@ fn show_preferences_dialog(
 
     dialog.add(&page);
     dialog.present(Some(parent));
+}
+
+fn exclusion_summary(exclusions: &[ExclusionPreference]) -> String {
+    let active = exclusions.iter().filter(|exclusion| exclusion.enabled).count();
+    let paused = exclusions.len().saturating_sub(active);
+    match (active, paused) {
+        (0, 0) => "No exclusions · add PNG images or folders".to_owned(),
+        (active, 0) => format!("{active} active exclusion{}", if active == 1 { "" } else { "s" }),
+        (0, paused) => format!("{paused} paused exclusion{}", if paused == 1 { "" } else { "s" }),
+        (active, paused) => format!("{active} active · {paused} paused"),
+    }
+}
+
+fn exclusion_kind(pattern: &str) -> &'static str {
+    if pattern.ends_with("/**") || pattern.ends_with("/**/*") {
+        "Folder"
+    } else if pattern.to_ascii_lowercase().ends_with(".png") {
+        "PNG image"
+    } else {
+        "Pattern"
+    }
+}
+
+fn rebuild_exclusion_rows(
+    expander: &adw::ExpanderRow,
+    preferences: &GuiPreferences,
+    rows: &Rc<RefCell<Vec<adw::ActionRow>>>,
+) {
+    for row in rows.borrow_mut().drain(..) {
+        expander.remove(&row);
+    }
+
+    let exclusions = preferences.exclude_patterns.borrow().clone();
+    expander.set_subtitle(&exclusion_summary(&exclusions));
+
+    if exclusions.is_empty() {
+        let empty_row = adw::ActionRow::builder()
+            .title("Nothing is excluded")
+            .subtitle("Add a PNG image or folder above. Exclusions can be paused at any time.")
+            .build();
+        expander.add_row(&empty_row);
+        rows.borrow_mut().push(empty_row);
+        return;
+    }
+
+    for exclusion in exclusions {
+        let row = adw::ActionRow::builder()
+            .title(exclusion.pattern.as_str())
+            .subtitle(exclusion_kind(&exclusion.pattern))
+            .title_lines(1)
+            .subtitle_lines(1)
+            .use_markup(false)
+            .build();
+
+        let enabled_switch = gtk::Switch::new();
+        enabled_switch.set_active(exclusion.enabled);
+        enabled_switch.set_valign(gtk::Align::Center);
+        enabled_switch.set_tooltip_text(Some("Enable or pause this exclusion for future scans"));
+        row.add_suffix(&enabled_switch);
+
+        let remove_button = gtk::Button::from_icon_name("user-trash-symbolic");
+        remove_button.add_css_class("flat");
+        remove_button.set_valign(gtk::Align::Center);
+        remove_button.set_tooltip_text(Some("Delete exclusion"));
+        row.add_suffix(&remove_button);
+
+        row.set_activatable_widget(Some(&enabled_switch));
+        expander.add_row(&row);
+        rows.borrow_mut().push(row);
+
+        let preferences_for_switch = preferences.clone();
+        let expander_for_switch = expander.downgrade();
+        let pattern_for_switch = exclusion.pattern.clone();
+        enabled_switch.connect_active_notify(move |switch| {
+            {
+                let mut exclusions = preferences_for_switch.exclude_patterns.borrow_mut();
+                if let Some(exclusion) = exclusions
+                    .iter_mut()
+                    .find(|exclusion| exclusion.pattern == pattern_for_switch)
+                {
+                    exclusion.enabled = switch.is_active();
+                }
+            }
+
+            if let Some(expander) = expander_for_switch.upgrade() {
+                let exclusions = preferences_for_switch.exclude_patterns.borrow().clone();
+                expander.set_subtitle(&exclusion_summary(&exclusions));
+            }
+        });
+
+        let preferences_for_remove = preferences.clone();
+        let expander_weak = expander.downgrade();
+        let rows_weak = Rc::downgrade(rows);
+        let pattern_for_remove = exclusion.pattern;
+        remove_button.connect_clicked(move |_| {
+            preferences_for_remove
+                .exclude_patterns
+                .borrow_mut()
+                .retain(|exclusion| exclusion.pattern != pattern_for_remove);
+            if let (Some(expander), Some(rows)) = (expander_weak.upgrade(), rows_weak.upgrade()) {
+                rebuild_exclusion_rows(&expander, &preferences_for_remove, &rows);
+            }
+        });
+    }
+}
+
+fn connect_exclusion_picker(
+    row: &adw::ActionRow,
+    parent: &adw::ApplicationWindow,
+    preferences: &GuiPreferences,
+    expander: &adw::ExpanderRow,
+    rows: &Rc<RefCell<Vec<adw::ActionRow>>>,
+    select_directories: bool,
+) {
+    let parent = parent.clone();
+    let preferences = preferences.clone();
+    let expander = expander.downgrade();
+    //let rows = Rc::downgrade(rows); TESTING BRUH
+    let rows = rows.clone();
+
+    row.connect_activated(move |_| {
+        let (title, action, accept_label) = if select_directories {
+            ("Exclude folders", gtk::FileChooserAction::SelectFolder, "Add folder")
+        } else {
+            ("Exclude PNG images", gtk::FileChooserAction::Open, "Add PNG")
+        };
+        let chooser = gtk::FileChooserNative::new(
+            Some(title),
+            Some(&parent),
+            action,
+            Some(accept_label),
+            Some("Cancel"),
+        );
+        chooser.set_select_multiple(true);
+        if !select_directories {
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("PNG images"));
+            filter.add_mime_type("image/png");
+            filter.add_pattern("*.png");
+            filter.add_pattern("*.PNG");
+            chooser.add_filter(&filter);
+        }
+
+        let preferences = preferences.clone();
+        let expander_weak = expander.clone();
+        //let rows_weak = rows.clone(); TESTING BRUH
+        let rows_for_response = rows.clone();
+        let chooser_keepalive = Rc::new(RefCell::new(Some(chooser.clone())));
+        let chooser_keepalive_on_response = chooser_keepalive.clone();
+        chooser.connect_response(move |dialog, response| {
+            if response == gtk::ResponseType::Accept {
+                let mut exclusions = preferences.exclude_patterns.borrow_mut();
+                for path in selected_paths(dialog) {
+                    if path.file_name().is_none() {
+                        continue;
+                    }
+                    let path = path.to_string_lossy().replace('\\', "/");
+                    let path = path.trim_end_matches('/');
+                    let pattern = if select_directories {
+                        format!("{path}/**")
+                    } else {
+                        path.to_owned()
+                    };
+                    if !exclusions
+                        .iter()
+                        .any(|exclusion| exclusion.pattern == pattern)
+                    {
+                        exclusions.push(ExclusionPreference {
+                            pattern,
+                            enabled: true,
+                        });
+                    }
+                }
+                drop(exclusions);
+/* TESTING BRUH
+                if let (Some(expander), Some(rows)) =
+                    (expander_weak.upgrade(), rows_weak.upgrade())
+                {
+                    rebuild_exclusion_rows(&expander, &preferences, &rows);
+*/
+                if let Some(expander) = expander_weak.upgrade() {
+                    rebuild_exclusion_rows(&expander, &preferences, &rows_for_response);
+                    expander.set_expanded(true);
+                }
+            }
+            dialog.hide();
+            chooser_keepalive_on_response.borrow_mut().take();
+        });
+        chooser.show();
+    });
 }
 
 fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
@@ -766,115 +1009,140 @@ fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
 }
 
 fn show_getting_started_dialog(parent: &adw::ApplicationWindow) {
-    // Butter's release notes call out guided onboarding; use an Adwaita
-    // carousel so SIOV's quick start feels like a short, native walkthrough.
+    // A Stack presents exactly one step at a time. Unlike the previous
+    // carousel of StatusPages, pages cannot shrink into adjacent columns.
     let dialog = adw::Dialog::new();
     dialog.set_title("Getting Started");
     dialog.set_content_width(560);
     dialog.set_content_height(500);
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 14);
-    content.set_margin_top(20);
-    content.set_margin_bottom(20);
-    content.set_margin_start(24);
-    content.set_margin_end(24);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
-    let carousel = adw::Carousel::new();
-    carousel.set_hexpand(true);
-    carousel.set_vexpand(true);
-    for (icon, title, description) in [
+    let header = adw::HeaderBar::new();
+    let title = gtk::Label::new(Some("Getting Started"));
+    title.add_css_class("heading");
+    header.set_title_widget(Some(&title));
+
+    let close_button = gtk::Button::from_icon_name("window-close-symbolic");
+
+    close_button.add_css_class("flat");
+    close_button.add_css_class("circular");
+
+    content.append(&header);
+
+    let stack = gtk::Stack::new();
+    stack.set_hexpand(true);
+    stack.set_vexpand(true);
+    stack.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
+    stack.set_transition_duration(180);
+
+    let steps = [
         (
+            "add-images",
             "image-x-generic-symbolic",
             "Add images",
             "Choose individual PNG images with the plus button in the header bar.",
         ),
         (
+            "scan-folder",
             "folder-open-symbolic",
             "Scan a folder",
             "Choose a folder to recursively discover PNG images. Hidden folders are skipped by default.",
         ),
         (
+            "filter-scan",
             "edit-find-symbolic",
             "Filter your scan",
-            "Use Preferences to include matching paths or exclude folders such as backups and thumbnails.",
+            "Open Preferences to include matching paths or exclude individual files, folders, and glob patterns.",
         ),
         (
+            "optimize",
             "emblem-ok-symbolic",
             "Preview or optimize",
             "Preview estimates savings without changing files. Optimize writes an image only when the result is smaller.",
         ),
-    ] {
+    ];
+
+    for (name, icon, heading, description) in steps {
         let page = adw::StatusPage::builder()
             .icon_name(icon)
-            .title(title)
+            .title(heading)
             .description(description)
             .build();
-        page.set_margin_top(18);
-        page.set_margin_bottom(18);
-        carousel.append(&page);
+        page.set_hexpand(true);
+        page.set_vexpand(true);
+        page.set_margin_start(28);
+        page.set_margin_end(28);
+        page.set_margin_top(20);
+        page.set_margin_bottom(20);
+        stack.add_named(&page, Some(name));
     }
+    content.append(&stack);
 
-    let indicators = adw::CarouselIndicatorDots::new();
-    indicators.set_carousel(Some(&carousel));
-    indicators.set_halign(gtk::Align::Center);
-
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    footer.set_hexpand(true);
+    let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    navigation.set_margin_start(20);
+    navigation.set_margin_end(20);
+    navigation.set_margin_top(8);
+    navigation.set_margin_bottom(18);
     let back_button = gtk::Button::with_label("Back");
     back_button.add_css_class("flat");
     back_button.set_sensitive(false);
-    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
+    let step_label = gtk::Label::new(Some("1 of 4"));
+    step_label.add_css_class("dim-label");
+    step_label.set_hexpand(true);
+    step_label.set_halign(gtk::Align::Center);
     let next_button = gtk::Button::with_label("Next");
     next_button.add_css_class("suggested-action");
-    footer.append(&back_button);
-    footer.append(&spacer);
-    footer.append(&next_button);
+    navigation.append(&back_button);
+    navigation.append(&step_label);
+    navigation.append(&next_button);
+    content.append(&navigation);
 
-    let current_page = Rc::new(Cell::new(0_u32));
-    {
-        let current_page = current_page.clone();
+    let current_step = Rc::new(Cell::new(0_usize));
+    let update_navigation = {
         let back_button = back_button.clone();
         let next_button = next_button.clone();
-        carousel.connect_page_changed(move |carousel, index| {
-            current_page.set(index);
+        let step_label = step_label.clone();
+        move |index: usize| {
             back_button.set_sensitive(index > 0);
-            next_button.set_label(if index + 1 >= carousel.n_pages() {
-                "Done"
-            } else {
-                "Next"
-            });
-        });
-    }
+            next_button.set_label(if index + 1 == steps.len() { "Done" } else { "Next" });
+            step_label.set_text(&format!("{} of {}", index + 1, steps.len()));
+        }
+    };
+
     {
-        let carousel = carousel.clone();
-        let current_page = current_page.clone();
+        let stack = stack.clone();
+        let current_step = current_step.clone();
+        let update_navigation = update_navigation.clone();
         back_button.connect_clicked(move |_| {
-            let index = current_page.get();
-            if index > 0 {
-                let page = carousel.nth_page(index - 1);
-                carousel.scroll_to(&page, true);
-            }
+            let index = current_step.get().saturating_sub(1);
+            current_step.set(index);
+            stack.set_visible_child_name(steps[index].0);
+            update_navigation(index);
         });
     }
     {
-        let carousel = carousel.clone();
-        let current_page = current_page.clone();
+        let stack = stack.clone();
+        let current_step = current_step.clone();
         let dialog = dialog.clone();
+        let update_navigation = update_navigation.clone();
         next_button.connect_clicked(move |_| {
-            let index = current_page.get();
-            if index + 1 >= carousel.n_pages() {
+            let index = current_step.get();
+            if index + 1 >= steps.len() {
                 dialog.close();
-            } else {
-                let page = carousel.nth_page(index + 1);
-                carousel.scroll_to(&page, true);
+                return;
             }
+            let next_index = index + 1;
+            current_step.set(next_index);
+            stack.set_visible_child_name(steps[next_index].0);
+            update_navigation(next_index);
         });
+    }
+    {
+        let dialog = dialog.clone();
+        close_button.connect_clicked(move |_| {dialog.close(); });
     }
 
-    content.append(&carousel);
-    content.append(&indicators);
-    content.append(&footer);
     dialog.set_child(Some(&content));
     dialog.present(Some(parent));
 }
